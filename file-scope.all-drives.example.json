@@ -1,0 +1,16 @@
+{
+  "mode": "all_drives",
+  "default_root": "C:/",
+  "excluded_paths": [
+    "%LOCALAPPDATA%/GeminiLocalMcp",
+    "C:/Windows",
+    "C:/Program Files",
+    "C:/Program Files (x86)",
+    "C:/ProgramData",
+    "%USERPROFILE%/.ssh",
+    "%USERPROFILE%/.aws",
+    "%USERPROFILE%/.gnupg",
+    "%LOCALAPPDATA%/Google/Chrome/User Data",
+    "%LOCALAPPDATA%/Microsoft/Edge/User Data"
+  ]
+}

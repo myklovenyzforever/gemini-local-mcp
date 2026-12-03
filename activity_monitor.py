@@ -1,0 +1,1809 @@
+import asyncio
+import json
+import os
+import tempfile
+import time
+import urllib.parse
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastmcp.server.dependencies import get_access_token, get_http_headers
+from fastmcp.server.middleware import Middleware
+
+
+MONITOR_HOST = "127.0.0.1"
+MONITOR_PORT = 17662
+MAX_CONVERSATIONS = 60
+MAX_ITEMS = 800
+MAX_PREVIEW_CHARS = 3600
+
+TURN_GAP_SECONDS = 45.0
+CONV_IDLE_SPLIT_SECONDS = 25 * 60.0
+WORKSPACE_SWITCH_GAP_SECONDS = 90.0
+WORKSPACE_RESUME_WINDOW_SECONDS = 2 * 3600.0
+
+SYSTEM_VERIFY_CONV_ID = "conv_system_verify"
+
+WRITE_TOOLS = {"edit_text", "apply_edits", "write_text", "write_file_chunk", "create_directory", "copy_path", "move_path", "recycle_path"}
+CMD_TOOLS = {"run_command", "run_local_task"}
+
+
+def _short(val: Any, limit: int = 90) -> str:
+    text = str(val or "").strip().replace("\r", " ").replace("\n", " ")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def extract_workspace_hint(tool_name: str, args: dict[str, Any]) -> str:
+    candidates: list[str] = []
+    if tool_name == "run_command" and args.get("cwd"):
+        candidates.append(str(args["cwd"]))
+    for key in ("path", "source", "destination"):
+        if isinstance(args.get(key), str) and args[key].strip():
+            candidates.append(args[key].strip())
+    if not candidates and tool_name == "read_files_batch":
+        for item in (args.get("requests") or [])[:3]:
+            if isinstance(item, dict) and item.get("path"):
+                candidates.append(str(item["path"]))
+    if not candidates and tool_name == "apply_edits":
+        for item in (args.get("files") or [])[:3]:
+            if isinstance(item, dict) and item.get("path"):
+                candidates.append(str(item["path"]))
+
+    if not candidates:
+        return ""
+
+    raw = candidates[0].replace("/", "\\").strip()
+    if len(raw) >= 2 and raw[1] == ":":
+        parts = [p for p in raw.split("\\") if p]
+        if len(parts) <= 1:
+            return parts[0].upper() + "\\"
+        # Keep drive + up to 2 top-level project folders as project anchor
+        depth = 3 if len(parts) >= 3 and parts[1].lower().startswith(("agent-", "users", "projects", "work", "code")) else 2
+        anchor_parts = parts[: min(len(parts), depth)]
+        # If last segment looks like a filename with extension and we have >=2 parts, drop filename
+        if len(anchor_parts) >= 2 and "." in anchor_parts[-1] and not anchor_parts[-1].startswith("."):
+            anchor_parts = anchor_parts[:-1]
+        return "\\".join(anchor_parts) if len(anchor_parts) > 1 else anchor_parts[0].upper() + "\\"
+    parts = [p for p in raw.split("\\") if p and p != "."]
+    if not parts:
+        return ""
+    if "." in parts[0] and len(parts) == 1:
+        return ""
+    return parts[0]
+
+
+def workspace_short_label(hint: str) -> str:
+    if not hint:
+        return ""
+    cleaned = hint.rstrip("\\/")
+    if len(cleaned) == 2 and cleaned[1] == ":":
+        return f"{cleaned.upper()} 盘"
+    leaf = cleaned.split("\\")[-1]
+    return _short(leaf, 22)
+
+
+def infer_auto_title(tool_name: str, args: dict[str, Any], workspace_hint: str) -> str:
+    ws_label = workspace_short_label(workspace_hint)
+    action_map = {
+        "directory_tree": "目录探索",
+        "list_directory": "目录浏览",
+        "search_names": "文件查找",
+        "search_text": f"搜索「{_short(args.get('query', ''), 12)}」" if args.get("query") else "代码搜索",
+        "file_outline": "代码大纲",
+        "read_text": "文件阅读",
+        "read_files_batch": "批量阅读",
+        "edit_text": "代码修改",
+        "apply_edits": "批量修改",
+        "write_text": "新建/写入文件",
+        "recycle_path": "文件清理",
+        "run_command": "终端命令执行",
+        "run_local_task": "语法与哈希检查",
+    }
+    act = action_map.get(tool_name, "本地操作")
+    return f"{ws_label} · {act}" if ws_label else act
+
+
+def describe_tool_call(name: str, args: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Returns (icon, title, subtitle, category)."""
+    path = args.get("path") or ""
+    if name == "directory_tree":
+        target = path or "全部已挂载磁盘"
+        return "📂", f"查看目录树：{target}", f"最大深度 {args.get('max_depth', 3)}", "read"
+    if name == "list_directory":
+        target = path or "电脑全部盘符"
+        return "📁", f"列出目录：{target}", f"offset={args.get('offset', 0)}, limit={args.get('limit', 100)}", "read"
+    if name == "search_names":
+        return "🔎", f"按文件名搜索：{args.get('pattern', '*')}", f"范围：{path or '默认盘'}", "read"
+    if name == "search_text":
+        extra = f" ({args['file_glob']})" if args.get("file_glob") else ""
+        return "🔍", f"全文搜索：「{_short(args.get('query', ''), 48)}」", f"范围：{path or '默认盘'}{extra}", "read"
+    if name == "file_info":
+        return "ℹ️", f"查看文件属性：{path}", "", "read"
+    if name == "file_outline":
+        return "🧭", f"提取代码大纲：{path}", "", "read"
+    if name == "read_text":
+        s, e = args.get("start_line"), args.get("end_line")
+        rng = f"第 {s or 1}–{e or '末'} 行" if (s or e) else "全文"
+        return "📖", f"读取文件：{path}", rng, "read"
+    if name == "read_files_batch":
+        reqs = args.get("requests") or []
+        names = ", ".join(_short(r.get("path", ""), 28) for r in reqs[:3] if isinstance(r, dict))
+        extra = f"共 {len(reqs)} 项"
+        return "📚", f"批量读取文件（{extra}）", names, "read"
+    if name == "read_file_chunk":
+        return "🧩", f"分块读取：{path}", f"offset={args.get('offset', 0)}", "read"
+    if name == "edit_text":
+        edits = args.get("edits") or []
+        return "✏️", f"局部修改文件：{path}", f"{len(edits)} 处替换" + (" (预演)" if args.get("dry_run") else ""), "write"
+    if name == "apply_edits":
+        files = args.get("files") or []
+        names = ", ".join(_short(f.get("path", ""), 28) for f in files[:3] if isinstance(f, dict))
+        return "📦", f"跨文件批量编辑（共 {len(files)} 个文件）", names, "write"
+    if name == "write_text":
+        txt = args.get("text") or ""
+        return "📝", f"写入文件：{path}", f"{len(txt)} 字符", "write"
+    if name == "write_file_chunk":
+        return "💾", f"分块写入文件：{path}", f"offset={args.get('offset', 0)}", "write"
+    if name == "create_directory":
+        return "📁", f"新建文件夹：{path}", "", "write"
+    if name == "copy_path":
+        return "📋", f"复制：{args.get('source', '')} → {args.get('destination', '')}", "", "write"
+    if name == "move_path":
+        return "🚚", f"移动/重命名：{args.get('source', '')} → {args.get('destination', '')}", "", "write"
+    if name == "recycle_path":
+        return "🗑️", f"移入回收站：{path}", "", "write"
+    if name == "run_local_task":
+        return "🛠️", f"运行预设任务：{args.get('task', '')}", _short(path, 70), "cmd"
+    if name == "run_command":
+        cmd = _short(args.get("command", ""), 72)
+        cwd = args.get("cwd") or "默认目录"
+        return "⚡", f"执行终端命令：{cmd}", f"目录：{cwd} · {args.get('shell', 'powershell')}", "cmd"
+    return "🔧", f"调用工具：{name}", _short(json.dumps(args, ensure_ascii=False), 80), "read"
+
+
+def summarize_result(name: str, data: Any) -> tuple[str, str]:
+    if not isinstance(data, dict):
+        return "已完成", _short(data, MAX_PREVIEW_CHARS)
+
+    if name == "list_directory":
+        entries = data.get("entries") or []
+        preview = "\n".join(f"[{e.get('kind')}] {e.get('name')}" for e in entries[:35] if isinstance(e, dict))
+        return f"共返回 {len(entries)} 项", preview[:MAX_PREVIEW_CHARS]
+    if name == "directory_tree":
+        return f"展示 {data.get('entries_shown', 0)} 个节点", str(data.get("tree", ""))[:MAX_PREVIEW_CHARS]
+    if name in ("search_names", "search_text"):
+        matches = data.get("matches") or []
+        if name == "search_text":
+            preview = "\n".join(f"{m.get('file')}:{m.get('line')}  {m.get('text')}" for m in matches[:30] if isinstance(m, dict))
+        else:
+            preview = "\n".join(str(m) for m in matches[:35])
+        return f"命中 {len(matches)} 处", preview[:MAX_PREVIEW_CHARS]
+    if name == "file_outline":
+        syms = data.get("symbols") or []
+        preview = "\n".join(f"L{s.get('line')}: [{s.get('kind')}] {s.get('name')}" for s in syms[:40] if isinstance(s, dict))
+        return f"共 {data.get('total_lines', 0)} 行 · {len(syms)} 个符号", preview[:MAX_PREVIEW_CHARS]
+    if name == "read_text":
+        s, e, total = data.get("start_line"), data.get("end_line"), data.get("total_lines")
+        return f"已读第 {s}–{e} 行（总 {total} 行）", str(data.get("text", ""))[:MAX_PREVIEW_CHARS]
+    if name == "read_files_batch":
+        res = data.get("results") or []
+        ok = sum(1 for r in res if isinstance(r, dict) and "error" not in r)
+        preview = "\n".join(
+            f"✓ {r.get('path')} (L{r.get('start_line')}–{r.get('end_line')})" if "error" not in r else f"✗ {r.get('path')}: {r.get('error')}"
+            for r in res if isinstance(r, dict)
+        )
+        return f"成功读取 {ok}/{len(res)} 项", preview[:MAX_PREVIEW_CHARS]
+    if name == "edit_text":
+        return f"已替换 {data.get('hunks_applied', 0)} 处（{data.get('bytes_written', 0)} B）", str(data.get("diff", ""))[:MAX_PREVIEW_CHARS]
+    if name == "apply_edits":
+        res = data.get("results") or []
+        diffs = "\n\n".join(f"=== {r.get('path')} ({r.get('action')}) ===\n{r.get('diff', '')}" for r in res if isinstance(r, dict))
+        return f"已原子更新 {data.get('files_count', 0)} 个文件", diffs[:MAX_PREVIEW_CHARS]
+    if name == "write_text":
+        return f"已写入 {data.get('bytes_written', 0)} 字节", f"path: {data.get('path')}\nsha256: {data.get('sha256')}"
+    if name in ("run_command", "run_local_task"):
+        code = data.get("exit_code", 0)
+        timed_out = data.get("timed_out", False)
+        status = "超时中止" if timed_out else f"退出码 {code}"
+        out = str(data.get("stdout") or "")
+        err = str(data.get("stderr") or "")
+        combined = (out + ("\n[stderr]\n" + err if err else "")).strip()
+        return status, combined[:MAX_PREVIEW_CHARS]
+    return "执行成功", json.dumps(data, ensure_ascii=False, indent=2)[:MAX_PREVIEW_CHARS]
+
+
+class ActivityHub:
+    def __init__(
+        self,
+        *,
+        storage_path: Path | None = None,
+        gemini_client_id: str | None = None,
+    ) -> None:
+        self.storage_path = storage_path
+        self.gemini_client_id = gemini_client_id
+        self._seq = 0
+        self._conv_seq = 0
+        self._conversations: dict[str, dict[str, Any]] = {}
+        self._session_header_map: dict[str, str] = {}
+        self._items: list[dict[str, Any]] = []
+        self._by_id: dict[int, dict[str, Any]] = {}
+        self._routing: dict[str, Any] = {
+            "mode": "auto",          # "auto" | "locked"
+            "target_conv_id": None,  # active/locked target conversation id
+            "force_next_new": False, # split very next Gemini call into a fresh conversation
+            "hide_verify": True,     # hide system verification bucket by default
+        }
+        self._subscribers: set[asyncio.Queue[str]] = set()
+        self._save_handle: asyncio.TimerHandle | None = None
+        self._load_from_disk()
+
+    def _load_from_disk(self) -> None:
+        if not self.storage_path or not self.storage_path.is_file():
+            return
+        try:
+            raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            self._seq = int(raw.get("seq", 0))
+            self._conv_seq = int(raw.get("conv_seq", 0))
+            saved_routing = raw.get("routing")
+            if isinstance(saved_routing, dict):
+                self._routing["mode"] = saved_routing.get("mode", "auto") if saved_routing.get("mode") in ("auto", "locked") else "auto"
+                self._routing["target_conv_id"] = saved_routing.get("target_conv_id")
+                self._routing["hide_verify"] = bool(saved_routing.get("hide_verify", True))
+            for conv in raw.get("conversations") or []:
+                if isinstance(conv, dict) and conv.get("id"):
+                    self._conversations[conv["id"]] = conv
+            for item in raw.get("items") or []:
+                if isinstance(item, dict) and isinstance(item.get("id"), int):
+                    if item.get("status") == "running":
+                        item["status"] = "error"
+                        item["result_summary"] = "服务重启导致中断"
+                    self._items.append(item)
+                    self._by_id[item["id"]] = item
+            if self._routing["target_conv_id"] not in self._conversations:
+                self._routing["target_conv_id"] = None
+                self._routing["mode"] = "auto"
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def flush_to_disk(self) -> None:
+        if not self.storage_path:
+            return
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 2,
+                "seq": self._seq,
+                "conv_seq": self._conv_seq,
+                "routing": {
+                    "mode": self._routing["mode"],
+                    "target_conv_id": self._routing["target_conv_id"],
+                    "hide_verify": self._routing["hide_verify"],
+                },
+                "conversations": list(self._conversations.values()),
+                "items": self._items[-MAX_ITEMS:],
+            }
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=self.storage_path.parent, prefix=".hud-", delete=False) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(data)
+                tf.flush()
+                os.fsync(tf.fileno())
+            tmp_path.replace(self.storage_path)
+        except OSError:
+            pass
+
+    def _schedule_save(self) -> None:
+        if not self.storage_path:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            if self._save_handle is not None:
+                self._save_handle.cancel()
+            self._save_handle = loop.call_later(0.6, self.flush_to_disk)
+        except RuntimeError:
+            self.flush_to_disk()
+
+    def _broadcast(self, payload: dict[str, Any]) -> None:
+        msg = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        stale = []
+        for q in self._subscribers:
+            try:
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                stale.append(q)
+        for q in stale:
+            self._subscribers.discard(q)
+
+    def _broadcast_state(self) -> None:
+        self._broadcast({"type": "state", "state": self.full_state()})
+        self._schedule_save()
+
+    def _ensure_verify_conversation(self, now: float) -> dict[str, Any]:
+        conv = self._conversations.get(SYSTEM_VERIFY_CONV_ID)
+        if not conv:
+            conv = {
+                "id": SYSTEM_VERIFY_CONV_ID,
+                "title": "系统连接自检",
+                "custom_title": True,
+                "kind": "verify",
+                "pinned": False,
+                "workspace_hint": "",
+                "created_at": now,
+                "updated_at": now,
+                "turn_counter": 0,
+                "last_call_at": 0.0,
+            }
+            self._conversations[SYSTEM_VERIFY_CONV_ID] = conv
+        return conv
+
+    def _create_conversation(
+        self,
+        *,
+        title: str | None = None,
+        custom_title: bool = False,
+        workspace_hint: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = now if now is not None else time.time()
+        self._conv_seq += 1
+        cid = f"conv_{datetime.fromtimestamp(ts).strftime('%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        conv = {
+            "id": cid,
+            "title": title.strip() if (title and title.strip()) else f"Gemini 对话 #{self._conv_seq}",
+            "custom_title": bool(custom_title and title and title.strip()),
+            "kind": "gemini",
+            "pinned": False,
+            "workspace_hint": workspace_hint,
+            "created_at": ts,
+            "updated_at": ts,
+            "turn_counter": 0,
+            "last_call_at": 0.0,
+        }
+        self._conversations[cid] = conv
+        self._prune_if_needed()
+        return conv
+
+    def _prune_if_needed(self) -> None:
+        if len(self._items) > MAX_ITEMS:
+            excess = len(self._items) - MAX_ITEMS
+            removed = self._items[:excess]
+            self._items = self._items[excess:]
+            for it in removed:
+                self._by_id.pop(it["id"], None)
+
+        gemini_convs = [c for c in self._conversations.values() if c.get("kind") != "verify" and not c.get("pinned")]
+        if len(gemini_convs) > MAX_CONVERSATIONS:
+            gemini_convs.sort(key=lambda c: c.get("updated_at", 0))
+            to_drop = {c["id"] for c in gemini_convs[: len(gemini_convs) - MAX_CONVERSATIONS]}
+            for cid in to_drop:
+                if cid == self._routing.get("target_conv_id"):
+                    continue
+                self._conversations.pop(cid, None)
+            self._items = [it for it in self._items if it.get("conv_id") in self._conversations]
+            self._by_id = {it["id"]: it for it in self._items}
+
+    def _resolve_conversation(
+        self,
+        *,
+        tool_name: str,
+        args: dict[str, Any],
+        is_verify: bool,
+        session_header: str,
+        now: float,
+    ) -> tuple[dict[str, Any], int]:
+        if is_verify:
+            conv = self._ensure_verify_conversation(now)
+            if now - conv.get("last_call_at", 0.0) > TURN_GAP_SECONDS or conv.get("turn_counter", 0) == 0:
+                conv["turn_counter"] = int(conv.get("turn_counter", 0)) + 1
+            conv["last_call_at"] = now
+            conv["updated_at"] = now
+            return conv, conv["turn_counter"]
+
+        ws_hint = extract_workspace_hint(tool_name, args)
+
+        # 1. Explicit protocol session header if present
+        if session_header:
+            mapped_id = self._session_header_map.get(session_header)
+            if mapped_id and mapped_id in self._conversations:
+                conv = self._conversations[mapped_id]
+            else:
+                auto_title = infer_auto_title(tool_name, args, ws_hint)
+                conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
+                self._session_header_map[session_header] = conv["id"]
+        # 2. Locked mode: route strictly into locked target conversation
+        elif self._routing["mode"] == "locked" and self._routing.get("target_conv_id") in self._conversations:
+            conv = self._conversations[self._routing["target_conv_id"]]
+        # 3. User clicked "+ 新对话" split trigger
+        elif self._routing.get("force_next_new"):
+            self._routing["force_next_new"] = False
+            target_id = self._routing.get("target_conv_id")
+            target_conv = self._conversations.get(target_id) if target_id else None
+            if target_conv and target_conv.get("turn_counter", 0) == 0:
+                conv = target_conv
+            else:
+                auto_title = infer_auto_title(tool_name, args, ws_hint)
+                conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
+                self._routing["target_conv_id"] = conv["id"]
+        else:
+            # 4. Smart Auto Clustering
+            gemini_convs = [c for c in self._conversations.values() if c.get("kind") == "gemini"]
+            gemini_convs.sort(key=lambda c: c.get("updated_at", 0.0), reverse=True)
+            latest = gemini_convs[0] if gemini_convs else None
+
+            if latest is None:
+                auto_title = infer_auto_title(tool_name, args, ws_hint)
+                conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
+            elif latest.get("turn_counter", 0) == 0:
+                # Fresh empty conversation created manually by user
+                conv = latest
+            else:
+                gap = now - float(latest.get("last_call_at", 0.0) or latest.get("updated_at", 0.0))
+                latest_ws = (latest.get("workspace_hint") or "").casefold()
+                curr_ws = ws_hint.casefold()
+
+                if gap <= TURN_GAP_SECONDS:
+                    # Same active thinking loop -> keep in latest conversation
+                    conv = latest
+                elif gap > CONV_IDLE_SPLIT_SECONDS:
+                    # Idle > 25m -> check if an existing recent conversation (<2h) matches this workspace, else new
+                    matched = None
+                    if curr_ws:
+                        for cand in gemini_convs:
+                            if (cand.get("workspace_hint") or "").casefold() == curr_ws and (now - cand.get("updated_at", 0.0)) <= WORKSPACE_RESUME_WINDOW_SECONDS:
+                                matched = cand
+                                break
+                    if matched:
+                        conv = matched
+                    else:
+                        auto_title = infer_auto_title(tool_name, args, ws_hint)
+                        conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
+                else:
+                    # Between 45s and 25m: check if user switched to a completely different workspace root
+                    if curr_ws and latest_ws and curr_ws != latest_ws and not curr_ws.startswith(latest_ws) and not latest_ws.startswith(curr_ws) and gap > WORKSPACE_SWITCH_GAP_SECONDS:
+                        matched = None
+                        for cand in gemini_convs:
+                            cand_ws = (cand.get("workspace_hint") or "").casefold()
+                            if cand_ws and (curr_ws == cand_ws or curr_ws.startswith(cand_ws) or cand_ws.startswith(curr_ws)) and (now - cand.get("updated_at", 0.0)) <= WORKSPACE_RESUME_WINDOW_SECONDS:
+                                matched = cand
+                                break
+                        if matched:
+                            conv = matched
+                        else:
+                            auto_title = infer_auto_title(tool_name, args, ws_hint)
+                            conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
+                    else:
+                        conv = latest
+
+        # Update workspace hint & smart auto-title if still generic
+        if ws_hint and not conv.get("workspace_hint"):
+            conv["workspace_hint"] = ws_hint
+        if not conv.get("custom_title"):
+            if conv.get("turn_counter", 0) == 0 or ("·" not in conv.get("title", "") and ws_hint):
+                conv["title"] = infer_auto_title(tool_name, args, conv.get("workspace_hint") or ws_hint)
+
+        last_at = float(conv.get("last_call_at", 0.0) or 0.0)
+        if conv.get("turn_counter", 0) == 0 or (now - last_at) > TURN_GAP_SECONDS:
+            conv["turn_counter"] = int(conv.get("turn_counter", 0)) + 1
+        conv["last_call_at"] = now
+        conv["updated_at"] = now
+        self._routing["target_conv_id"] = conv["id"]
+        return conv, int(conv["turn_counter"])
+
+    def start_call(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        is_verify: bool = False,
+        session_header: str = "",
+    ) -> int:
+        self._seq += 1
+        call_id = self._seq
+        now = time.time()
+        conv, turn_index = self._resolve_conversation(
+            tool_name=tool_name,
+            args=args,
+            is_verify=is_verify,
+            session_header=session_header,
+            now=now,
+        )
+        icon, title, subtitle, category = describe_tool_call(tool_name, args)
+        entry = {
+            "id": call_id,
+            "conv_id": conv["id"],
+            "turn_index": turn_index,
+            "tool": tool_name,
+            "category": category,
+            "icon": icon,
+            "title": title,
+            "subtitle": subtitle,
+            "status": "running",
+            "started_at": now,
+            "time_str": datetime.fromtimestamp(now).strftime("%H:%M:%S"),
+            "duration_ms": None,
+            "result_summary": "正在执行…",
+            "preview": "",
+        }
+        self._items.append(entry)
+        self._by_id[call_id] = entry
+        self._prune_if_needed()
+        self._broadcast({
+            "type": "upsert",
+            "item": entry,
+            "conversation": self._serialize_conv(conv),
+            "routing": self._routing,
+        })
+        self._schedule_save()
+        return call_id
+
+    def finish_call(self, call_id: int, *, data: Any = None, error: str | None = None) -> None:
+        entry = self._by_id.get(call_id)
+        if not entry:
+            return
+        now = time.time()
+        entry["duration_ms"] = int((now - entry["started_at"]) * 1000)
+        if error is not None:
+            entry["status"] = "error"
+            entry["result_summary"] = f"失败：{_short(error, 80)}"
+            entry["preview"] = str(error)[:MAX_PREVIEW_CHARS]
+        else:
+            entry["status"] = "done"
+            summary, preview = summarize_result(entry["tool"], data)
+            entry["result_summary"] = summary
+            entry["preview"] = preview
+
+        conv = self._conversations.get(entry["conv_id"])
+        if conv:
+            conv["updated_at"] = now
+            conv["last_call_at"] = now
+
+        self._broadcast({
+            "type": "upsert",
+            "item": entry,
+            "conversation": self._serialize_conv(conv) if conv else None,
+            "routing": self._routing,
+        })
+        self._schedule_save()
+
+    def _serialize_conv(self, conv: dict[str, Any]) -> dict[str, Any]:
+        cid = conv["id"]
+        c_items = [it for it in self._items if it.get("conv_id") == cid]
+        return {
+            **conv,
+            "stats": {
+                "total": len(c_items),
+                "writes": sum(1 for it in c_items if it.get("category") == "write"),
+                "cmds": sum(1 for it in c_items if it.get("category") == "cmd"),
+                "errors": sum(1 for it in c_items if it.get("status") == "error"),
+                "running": sum(1 for it in c_items if it.get("status") == "running"),
+            },
+        }
+
+    def full_state(self) -> dict[str, Any]:
+        convs = [self._serialize_conv(c) for c in self._conversations.values()]
+        convs.sort(key=lambda c: (0 if c.get("pinned") else 1, 1 if c.get("kind") == "verify" else 0, -float(c.get("updated_at", 0))))
+        return {
+            "conversations": convs,
+            "items": self._items,
+            "routing": dict(self._routing),
+        }
+
+    # --- Conversation Management Operations ---
+
+    def action_new_conversation(self, title: str | None = None, lock: bool = False) -> dict[str, Any]:
+        conv = self._create_conversation(title=title, custom_title=bool(title and title.strip()))
+        self._routing["target_conv_id"] = conv["id"]
+        if lock:
+            self._routing["mode"] = "locked"
+            self._routing["force_next_new"] = False
+        else:
+            self._routing["force_next_new"] = True
+        self._broadcast_state()
+        return self._serialize_conv(conv)
+
+    def action_set_routing(self, *, mode: str | None = None, target_conv_id: str | None = "__keep__", hide_verify: bool | None = None) -> None:
+        if mode in ("auto", "locked"):
+            self._routing["mode"] = mode
+        if target_conv_id != "__keep__":
+            if target_conv_id is None or target_conv_id in self._conversations:
+                self._routing["target_conv_id"] = target_conv_id
+                self._routing["force_next_new"] = False
+        if self._routing["mode"] == "locked" and not self._routing.get("target_conv_id"):
+            self._routing["mode"] = "auto"
+        if hide_verify is not None:
+            self._routing["hide_verify"] = bool(hide_verify)
+        self._broadcast_state()
+
+    def action_rename_conversation(self, conv_id: str, title: str) -> bool:
+        conv = self._conversations.get(conv_id)
+        if not conv or not title.strip():
+            return False
+        conv["title"] = _short(title.strip(), 48)
+        conv["custom_title"] = True
+        conv["updated_at"] = time.time()
+        self._broadcast_state()
+        return True
+
+    def action_pin_conversation(self, conv_id: str, pinned: bool) -> bool:
+        conv = self._conversations.get(conv_id)
+        if not conv:
+            return False
+        conv["pinned"] = bool(pinned)
+        self._broadcast_state()
+        return True
+
+    def action_delete_conversation(self, conv_id: str) -> bool:
+        if conv_id not in self._conversations:
+            return False
+        self._conversations.pop(conv_id, None)
+        self._items = [it for it in self._items if it.get("conv_id") != conv_id]
+        self._by_id = {it["id"]: it for it in self._items}
+        if self._routing.get("target_conv_id") == conv_id:
+            self._routing["target_conv_id"] = None
+            self._routing["mode"] = "auto"
+        self._broadcast_state()
+        return True
+
+    def action_merge_conversation(self, source_conv_id: str, target_conv_id: str) -> bool:
+        if source_conv_id == target_conv_id:
+            return False
+        src = self._conversations.get(source_conv_id)
+        dst = self._conversations.get(target_conv_id)
+        if not src or not dst:
+            return False
+        offset_turn = int(dst.get("turn_counter", 0))
+        max_turn = offset_turn
+        for it in self._items:
+            if it.get("conv_id") == source_conv_id:
+                it["conv_id"] = target_conv_id
+                it["turn_index"] = offset_turn + int(it.get("turn_index", 1))
+                if it["turn_index"] > max_turn:
+                    max_turn = it["turn_index"]
+        dst["turn_counter"] = max_turn
+        dst["updated_at"] = max(float(dst.get("updated_at", 0)), float(src.get("updated_at", 0)))
+        self._conversations.pop(source_conv_id, None)
+        if self._routing.get("target_conv_id") == source_conv_id:
+            self._routing["target_conv_id"] = target_conv_id
+        self._broadcast_state()
+        return True
+
+    def action_move_turn(self, conv_id: str, turn_index: int, target_conv_id: str) -> bool:
+        if target_conv_id == "__new__":
+            dst = self._create_conversation(title=f"拆分对话 #{self._conv_seq + 1}", custom_title=False)
+            target_conv_id = dst["id"]
+        dst = self._conversations.get(target_conv_id)
+        if not dst or conv_id == target_conv_id:
+            return False
+        new_turn = int(dst.get("turn_counter", 0)) + 1
+        moved = 0
+        for it in self._items:
+            if it.get("conv_id") == conv_id and int(it.get("turn_index", 1)) == int(turn_index):
+                it["conv_id"] = target_conv_id
+                it["turn_index"] = new_turn
+                moved += 1
+        if not moved:
+            return False
+        dst["turn_counter"] = new_turn
+        dst["updated_at"] = time.time()
+        self._broadcast_state()
+        return True
+
+    def action_clear(self, scope: str = "all") -> None:
+        if scope == "all":
+            pinned_ids = {cid for cid, c in self._conversations.items() if c.get("pinned")}
+            self._conversations = {cid: c for cid, c in self._conversations.items() if cid in pinned_ids}
+            self._items = [it for it in self._items if it.get("conv_id") in pinned_ids]
+            self._by_id = {it["id"]: it for it in self._items}
+            if self._routing.get("target_conv_id") not in self._conversations:
+                self._routing["target_conv_id"] = None
+                self._routing["mode"] = "auto"
+        elif scope in self._conversations:
+            self._items = [it for it in self._items if it.get("conv_id") != scope]
+            self._by_id = {it["id"]: it for it in self._items}
+            self._conversations[scope]["turn_counter"] = 0
+        self._broadcast_state()
+
+    @asynccontextmanager
+    async def subscribe(self):
+        q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
+        self._subscribers.add(q)
+        try:
+            yield q
+        finally:
+            self._subscribers.discard(q)
+
+
+class ActivityMonitorMiddleware(Middleware):
+    def __init__(self, hub: ActivityHub) -> None:
+        self.hub = hub
+
+    async def on_call_tool(self, context, call_next):
+        msg = getattr(context, "message", None)
+        tool_name = getattr(msg, "name", "unknown")
+        raw_args = getattr(msg, "arguments", None)
+        args = raw_args if isinstance(raw_args, dict) else {}
+
+        is_verify = False
+        session_hdr = ""
+        try:
+            token = get_access_token()
+            client_id = getattr(token, "client_id", None) if token else None
+            if client_id == "loopback-test":
+                is_verify = True
+            elif self.hub.gemini_client_id and client_id and client_id != self.hub.gemini_client_id:
+                is_verify = True
+        except Exception:
+            pass
+
+        try:
+            headers = get_http_headers() or {}
+            session_hdr = (
+                headers.get("mcp-session-id")
+                or headers.get("x-conversation-id")
+                or headers.get("x-gemini-conversation-id")
+                or ""
+            ).strip()
+        except Exception:
+            pass
+
+        call_id = self.hub.start_call(
+            tool_name,
+            args,
+            is_verify=is_verify,
+            session_header=session_hdr,
+        )
+        try:
+            result = await call_next(context)
+        except Exception as exc:
+            self.hub.finish_call(call_id, error=str(exc))
+            raise
+
+        is_err = bool(getattr(result, "is_error", False))
+        structured = getattr(result, "structured_content", None)
+        if is_err:
+            err_text = ""
+            for block in getattr(result, "content", None) or []:
+                if getattr(block, "text", None):
+                    err_text = block.text
+                    break
+            self.hub.finish_call(call_id, error=err_text or "Tool returned error")
+        else:
+            self.hub.finish_call(call_id, data=structured)
+        return result
+
+
+MONITOR_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gemini MCP 实时工作台</title>
+<style id="hudStyles">
+  :root {
+    color-scheme: dark light;
+    --bg: #0d1017; --panel: #141923; --card: #181e2c; --card-hover: #1f2738;
+    --border: #273047; --fg: #e7ecf6; --muted: #8b98b4; --accent: #4f8cff;
+    --accent-soft: rgba(79,140,255,0.16); --ok: #2ecc71; --run: #f5a623;
+    --err: #ff5c6c; --code-bg: #090c12; --shadow: 0 6px 22px rgba(0,0,0,0.35);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f3f6fb; --panel: #ffffff; --card: #ffffff; --card-hover: #f0f5ff;
+      --border: #d9e1f0; --fg: #172033; --muted: #5c6b86; --accent: #2563eb;
+      --accent-soft: rgba(37,99,235,0.12); --ok: #15803d; --run: #d97706;
+      --err: #dc2626; --code-bg: #f1f5f9; --shadow: 0 6px 20px rgba(15,23,42,0.08);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; font-size: 12.5px; line-height: 1.45; }
+  button, input, select {
+    font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 8px; outline: none;
+  }
+  button { cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; transition: border-color .12s, background .12s; }
+  button:hover { border-color: var(--accent); background: var(--card-hover); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { opacity: 0.92; }
+  button.active-lock { background: rgba(245,166,35,0.18); border-color: var(--run); color: var(--run); font-weight: 600; }
+  button.danger { border-color: var(--err); color: var(--err); }
+  button.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 3px 6px; }
+  button.ghost:hover { color: var(--fg); border-color: var(--border); background: var(--card); }
+
+  .app-shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .topbar {
+    background: var(--panel); border-bottom: 1px solid var(--border); padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 7px; flex-shrink: 0;
+  }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .brand { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; flex-shrink: 0; }
+  .dot.offline { background: var(--err); }
+  .focus-banner {
+    padding: 6px 9px; border-radius: 7px; background: var(--code-bg); border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .focus-banner.running { border-color: var(--run); }
+  .focus-main { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pulse { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--run); margin-right: 6px; animation: blink 1s infinite; }
+  @keyframes blink { 0%,100%{opacity:1;} 50%{opacity:.25;} }
+
+  /* Compact conversation strip (always visible in floating / narrow windows, hidden on wide desktop layout) */
+  .conv-strip-wrap { display: flex; align-items: center; gap: 5px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+  .conv-pill {
+    padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--card);
+    font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; max-width: 190px;
+  }
+  .conv-pill:hover { border-color: var(--accent); }
+  .conv-pill.selected { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .conv-pill .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .conv-pill .cnt { font-size: 10.5px; opacity: 0.78; padding: 0 5px; border-radius: 99px; background: var(--code-bg); }
+
+  .workspace { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+  .sidebar {
+    width: 225px; border-right: 1px solid var(--border); background: var(--panel);
+    display: none; flex-direction: column; flex-shrink: 0;
+  }
+  @media (min-width: 700px) {
+    .sidebar { display: flex; }
+    .conv-strip-wrap { display: none; }
+  }
+  .side-head { padding: 8px; border-bottom: 1px solid var(--border); display: flex; gap: 5px; }
+  .conv-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .conv-item {
+    padding: 7px 8px; border-radius: 7px; border: 1px solid transparent; cursor: pointer;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .conv-item:hover { background: var(--card-hover); }
+  .conv-item.selected { background: var(--accent-soft); border-color: var(--accent); }
+  .conv-item-top { display: flex; align-items: center; justify-content: space-between; gap: 5px; font-weight: 600; }
+  .conv-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .conv-item-sub { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+
+  .main-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+  .conv-toolbar {
+    padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+  }
+  .conv-bar-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .conv-heading { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .conv-ws-tag { font-size: 11px; font-weight: 400; color: var(--muted); background: var(--code-bg); padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border); }
+  .inline-panel {
+    display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 6px;
+    background: var(--code-bg); border: 1px solid var(--accent);
+  }
+  .filter-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .chips { display: flex; gap: 4px; flex-wrap: wrap; }
+  .chip {
+    padding: 2px 8px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--border);
+    background: var(--card); color: var(--muted); cursor: pointer;
+  }
+  .chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .search-input { width: 135px; padding: 3px 7px; font-size: 11.5px; }
+
+  .feed { flex: 1; overflow-y: auto; padding: 9px 10px 24px; display: flex; flex-direction: column; gap: 9px; }
+  .empty { text-align: center; color: var(--muted); padding: 34px 12px; }
+
+  /* Turn Group Card */
+  .turn-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px; overflow: hidden;
+  }
+  .turn-card.running { border-color: var(--run); }
+  .turn-head {
+    padding: 7px 10px; background: var(--card); border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 3px; cursor: pointer;
+  }
+  .turn-head:hover { background: var(--card-hover); }
+  .turn-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .turn-title { font-weight: 700; font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+  .turn-summary { font-size: 11.8px; color: var(--fg); opacity: 0.92; }
+  .turn-meta { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .turn-steps { padding: 6px 8px; display: flex; flex-direction: column; gap: 5px; }
+  .turn-card.collapsed .turn-steps { display: none; }
+  .turn-card.collapsed .turn-head { border-bottom: none; }
+
+  details.step {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px; overflow: hidden;
+  }
+  details.step[data-status="running"] { border-color: var(--run); }
+  details.step[data-status="error"] { border-color: var(--err); }
+  details.step > summary {
+    list-style: none; cursor: pointer; padding: 6px 8px; display: flex; flex-direction: column; gap: 2px;
+  }
+  details.step > summary::-webkit-details-marker { display: none; }
+  details.step > summary:hover { background: var(--card-hover); }
+  .s-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .s-title { font-weight: 600; word-break: break-all; }
+  .badge { font-size: 10.5px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+  .badge.running { color: var(--run); border-color: var(--run); font-weight: 600; }
+  .badge.done { color: var(--ok); }
+  .badge.error { color: var(--err); border-color: var(--err); }
+  .s-row2 { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); }
+  pre {
+    margin: 0; padding: 7px 9px; background: var(--code-bg); border-top: 1px solid var(--border);
+    font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto;
+    font-family: Consolas, "Cascadia Mono", monospace;
+  }
+  .toast {
+    position: fixed; bottom: 12px; right: 12px; background: var(--accent); color: #fff;
+    padding: 6px 12px; border-radius: 7px; font-size: 12px; font-weight: 600; box-shadow: var(--shadow);
+    opacity: 0; pointer-events: none; transition: opacity .18s; z-index: 99;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="appRoot"></div>
+<script>
+const store = {
+  conversations: [],
+  items: [],
+  routing: { mode: 'auto', target_conv_id: null, force_next_new: false, hide_verify: true },
+  online: true,
+  views: new Set(),
+};
+
+function fmtMs(ms) {
+  if (ms == null) return '';
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function apiPost(path, body = {}) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return r.json();
+}
+
+function summarizeTurn(steps) {
+  const reads = steps.filter(s => s.category === 'read').length;
+  const writes = steps.filter(s => s.category === 'write');
+  const cmds = steps.filter(s => s.category === 'cmd');
+  const errs = steps.filter(s => s.status === 'error').length;
+  const running = steps.find(s => s.status === 'running');
+  if (running) {
+    return `正在执行第 ${steps.length} 步：${running.icon} ${running.title}`;
+  }
+  const parts = [`共 ${steps.length} 步`];
+  if (reads) parts.push(`探索/读取 ${reads} 次`);
+  if (writes.length) parts.push(`修改/文件操作 ${writes.length} 次`);
+  if (cmds.length) {
+    const lastCmd = cmds[cmds.length - 1];
+    parts.push(`终端 ${cmds.length} 次 (${lastCmd.result_summary})`);
+  }
+  if (errs) parts.push(`异常 ${errs} 处`);
+  return parts.join(' · ');
+}
+
+function buildMarkdownReport(conv, items) {
+  const lines = [`# 执行摘要：${conv ? conv.title : '全部对话'}`, ''];
+  if (conv?.workspace_hint) lines.push(`- 工作目录：\`${conv.workspace_hint}\``);
+  lines.push(`- 导出时间：${new Date().toLocaleString('zh-CN')}`, '');
+  const byTurn = new Map();
+  items.slice().sort((a, b) => a.id - b.id).forEach(it => {
+    const k = `${it.conv_id}#${it.turn_index || 1}`;
+    if (!byTurn.has(k)) byTurn.set(k, []);
+    byTurn.get(k).push(it);
+  });
+  let idx = 1;
+  for (const steps of byTurn.values()) {
+    lines.push(`## 第 ${idx++} 轮（${summarizeTurn(steps)}）`);
+    for (const s of steps) {
+      lines.push(`- ${s.icon} **${s.title}** — ${s.result_summary} (${fmtMs(s.duration_ms)})`);
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+class HudView {
+  constructor(doc, isPip = false) {
+    this.doc = doc;
+    this.isPip = isPip;
+    this.selectedConvId = '__auto_follow__'; // '__all__' or conv_id or '__auto_follow__'
+    this.filter = 'all'; // 'all' | 'write' | 'cmd' | 'error'
+    this.search = '';
+    this.inlineMode = null; // null | 'rename' | 'merge' | 'confirm_delete'
+    this.collapsedTurns = new Set();
+    this.openSteps = new Set();
+    this.mountShell();
+  }
+
+  effectiveConvId(visibleConvs) {
+    if (this.selectedConvId === '__all__') return '__all__';
+    const runningItem = store.items.slice().reverse().find(x => x.status === 'running');
+    if (this.selectedConvId === '__auto_follow__') {
+      if (runningItem) return runningItem.conv_id;
+      if (store.routing.target_conv_id && visibleConvs.some(c => c.id === store.routing.target_conv_id)) {
+        return store.routing.target_conv_id;
+      }
+      return visibleConvs[0]?.id || '__all__';
+    }
+    if (visibleConvs.some(c => c.id === this.selectedConvId)) return this.selectedConvId;
+    return visibleConvs[0]?.id || '__all__';
+  }
+
+  toast(msg) {
+    const el = this.doc.getElementById('hudToast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+  }
+
+  mountShell() {
+    const root = this.doc.getElementById('appRoot');
+    root.innerHTML = `
+      <div class="app-shell">
+        <div class="topbar">
+          <div class="top-row">
+            <div class="brand">
+              <span id="connDot" class="dot"></span>
+              <span>Gemini MCP 实时工作台</span>
+            </div>
+            <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+              <button data-act="new-conv" title="切分一个新对话（在 Gemini 新开聊天时点一下）">➕ 新对话</button>
+              <button id="lockModeBtn" data-act="toggle-lock" title="把后续所有 Gemini 工具调用固定归入当前选中对话">🎯 自动分流</button>
+              <button id="toggleVerifyBtn" class="ghost" data-act="toggle-verify" title="显示或隐藏系统连接自检记录">🧪</button>
+              ${this.isPip ? '' : '<button data-act="open-pip" class="primary" title="弹出置顶悬浮小窗（支持完整按对话分类操作）">📌 置顶悬浮窗</button>'}
+            </div>
+          </div>
+          <div id="focusBanner" class="focus-banner">
+            <div id="focusText" class="focus-main">空闲待命 · 等待 Gemini Desktop 调用工具…</div>
+            <div id="focusTimer" style="font-size:11.5px;color:var(--muted);white-space:nowrap;"></div>
+          </div>
+          <div id="convStrip" class="conv-strip-wrap"></div>
+        </div>
+
+        <div class="workspace">
+          <aside class="sidebar">
+            <div class="side-head">
+              <button data-act="select-conv" data-cid="__all__" style="flex:1;justify-content:center;">🗂️ 全部对话汇总</button>
+              <button data-act="new-conv" title="新建对话分组">➕</button>
+            </div>
+            <div id="sideConvList" class="conv-list"></div>
+          </aside>
+
+          <section class="main-pane">
+            <div id="convToolbar" class="conv-toolbar"></div>
+            <div id="feedPane" class="feed"></div>
+          </section>
+        </div>
+      </div>
+      <div id="hudToast" class="toast"></div>
+    `;
+
+    root.addEventListener('click', ev => this.handleClick(ev));
+    root.addEventListener('input', ev => {
+      if (ev.target.id === 'searchBox') {
+        this.search = ev.target.value;
+        this.renderFeedOnly();
+      }
+    });
+    root.addEventListener('keydown', ev => {
+      if (ev.target.id === 'renameInput' && ev.key === 'Enter') {
+        this.submitRename();
+      } else if (ev.target.id === 'renameInput' && ev.key === 'Escape') {
+        this.inlineMode = null;
+        this.render();
+      }
+    });
+    root.addEventListener('change', ev => {
+      const sel = ev.target.closest('select[data-act="move-turn"]');
+      if (sel && sel.value) {
+        const cid = sel.dataset.cid;
+        const tidx = Number(sel.dataset.tidx);
+        const dst = sel.value;
+        sel.value = '';
+        apiPost('/api/turns/move', { conv_id: cid, turn_index: tidx, target_conv_id: dst })
+          .then(() => this.toast('已移动该轮操作'));
+      }
+    });
+  }
+
+  async submitRename() {
+    const inp = this.doc.getElementById('renameInput');
+    const cid = inp?.dataset.cid;
+    const val = inp?.value?.trim();
+    if (cid && val) {
+      await apiPost('/api/conversations/rename', { conv_id: cid, title: val });
+      this.inlineMode = null;
+      this.toast('已重命名对话');
+    }
+  }
+
+  async handleClick(ev) {
+    const stepEl = ev.target.closest('details.step');
+    if (stepEl && ev.target.closest('summary')) {
+      setTimeout(() => {
+        const id = Number(stepEl.dataset.id);
+        if (stepEl.open) this.openSteps.add(id);
+        else this.openSteps.delete(id);
+      }, 0);
+      return;
+    }
+
+    const btn = ev.target.closest('[data-act]');
+    if (!btn) {
+      const turnHead = ev.target.closest('.turn-head');
+      if (turnHead && !ev.target.closest('select')) {
+        const key = turnHead.dataset.tkey;
+        if (this.collapsedTurns.has(key)) this.collapsedTurns.delete(key);
+        else this.collapsedTurns.add(key);
+        this.renderFeedOnly();
+      }
+      return;
+    }
+
+    const act = btn.dataset.act;
+    if (act === 'open-pip') {
+      openPipWindow();
+    } else if (act === 'select-conv') {
+      this.selectedConvId = btn.dataset.cid;
+      this.inlineMode = null;
+      if (this.selectedConvId !== '__all__') {
+        await apiPost('/api/conversations/routing', { target_conv_id: this.selectedConvId });
+      }
+      this.render();
+    } else if (act === 'new-conv') {
+      const res = await apiPost('/api/conversations/new', { lock: store.routing.mode === 'locked' });
+      if (res.conversation?.id) {
+        this.selectedConvId = res.conversation.id;
+        this.inlineMode = 'rename';
+      }
+      this.toast('已新建对话分组，后续调用将归入此处');
+      this.render();
+    } else if (act === 'toggle-lock') {
+      const visible = this.getVisibleConvs();
+      const curId = this.effectiveConvId(visible);
+      if (store.routing.mode === 'locked') {
+        await apiPost('/api/conversations/routing', { mode: 'auto' });
+        this.toast('已切换为：智能按项目/时间自动分流');
+      } else {
+        let targetId = curId !== '__all__' ? curId : (visible[0]?.id || null);
+        if (!targetId) {
+          const created = await apiPost('/api/conversations/new', { lock: true });
+          targetId = created.conversation?.id;
+        } else {
+          await apiPost('/api/conversations/routing', { mode: 'locked', target_conv_id: targetId });
+        }
+        this.selectedConvId = targetId || '__auto_follow__';
+        this.toast('已锁定：后续所有调用固定归入当前对话');
+      }
+    } else if (act === 'toggle-verify') {
+      await apiPost('/api/conversations/routing', { hide_verify: !store.routing.hide_verify });
+      this.toast(store.routing.hide_verify ? '已显示系统自检记录' : '已隐藏系统自检记录');
+    } else if (act === 'filter') {
+      this.filter = btn.dataset.val;
+      this.render();
+    } else if (act === 'pin-conv') {
+      const cid = btn.dataset.cid;
+      const conv = store.conversations.find(c => c.id === cid);
+      if (conv) {
+        await apiPost('/api/conversations/pin', { conv_id: cid, pinned: !conv.pinned });
+      }
+    } else if (act === 'start-rename') {
+      this.inlineMode = this.inlineMode === 'rename' ? null : 'rename';
+      this.render();
+      const inp = this.doc.getElementById('renameInput');
+      if (inp) { inp.focus(); inp.select(); }
+    } else if (act === 'save-rename') {
+      await this.submitRename();
+    } else if (act === 'start-merge') {
+      this.inlineMode = this.inlineMode === 'merge' ? null : 'merge';
+      this.render();
+    } else if (act === 'confirm-merge') {
+      const sel = this.doc.getElementById('mergeTargetSelect');
+      const src = btn.dataset.cid;
+      const dst = sel?.value;
+      if (src && dst) {
+        await apiPost('/api/conversations/merge', { source_conv_id: src, target_conv_id: dst });
+        this.selectedConvId = dst;
+        this.inlineMode = null;
+        this.toast('已合并对话记录');
+      }
+    } else if (act === 'ask-delete') {
+      this.inlineMode = this.inlineMode === 'confirm_delete' ? null : 'confirm_delete';
+      this.render();
+    } else if (act === 'do-delete') {
+      const cid = btn.dataset.cid;
+      this.inlineMode = null;
+      if (cid === '__all__') {
+        await apiPost('/api/clear', { scope: 'all' });
+        this.selectedConvId = '__auto_follow__';
+        this.toast('已清空未置顶历史');
+      } else if (cid) {
+        await apiPost('/api/conversations/delete', { conv_id: cid });
+        this.selectedConvId = '__auto_follow__';
+        this.toast('已删除该对话');
+      }
+    } else if (act === 'cancel-inline') {
+      this.inlineMode = null;
+      this.render();
+    } else if (act === 'copy-md') {
+      const cid = btn.dataset.cid;
+      const conv = store.conversations.find(c => c.id === cid) || null;
+      const list = cid === '__all__' ? store.items : store.items.filter(i => i.conv_id === cid);
+      const md = buildMarkdownReport(conv, list);
+      try {
+        await this.doc.defaultView.navigator.clipboard.writeText(md);
+        this.toast('已复制 Markdown 执行摘要');
+      } catch {
+        this.toast('复制失败，请聚焦窗口后重试');
+      }
+    }
+  }
+
+  getVisibleConvs() {
+    return store.conversations.filter(c => !(store.routing.hide_verify && c.kind === 'verify'));
+  }
+
+  render() {
+    const dot = this.doc.getElementById('connDot');
+    if (dot) dot.classList.toggle('offline', !store.online);
+
+    const visibleConvs = this.getVisibleConvs();
+    const curId = this.effectiveConvId(visibleConvs);
+
+    // Lock button & Verify button state
+    const lockBtn = this.doc.getElementById('lockModeBtn');
+    if (lockBtn) {
+      const locked = store.routing.mode === 'locked' && store.routing.target_conv_id;
+      lockBtn.className = locked ? 'active-lock' : '';
+      lockBtn.textContent = locked ? '🔒 已锁定当前对话' : '🎯 智能自动分流';
+    }
+    const vBtn = this.doc.getElementById('toggleVerifyBtn');
+    if (vBtn) {
+      vBtn.style.opacity = store.routing.hide_verify ? '0.45' : '1';
+      vBtn.title = store.routing.hide_verify ? '当前已隐藏系统自检（点击显示）' : '正在显示系统自检（点击隐藏）';
+    }
+
+    this.renderFocusBanner();
+    this.renderConvStrip(visibleConvs, curId);
+    this.renderSidebar(visibleConvs, curId);
+    this.renderConvToolbar(visibleConvs, curId);
+    this.renderFeedOnly(visibleConvs, curId);
+  }
+
+  renderFocusBanner() {
+    const banner = this.doc.getElementById('focusBanner');
+    const textEl = this.doc.getElementById('focusText');
+    const timerEl = this.doc.getElementById('focusTimer');
+    if (!banner) return;
+
+    const visibleItems = store.routing.hide_verify
+      ? store.items.filter(x => x.conv_id !== 'conv_system_verify')
+      : store.items;
+    const running = visibleItems.slice().reverse().find(x => x.status === 'running');
+    if (running) {
+      const conv = store.conversations.find(c => c.id === running.conv_id);
+      const prefix = conv ? `[${conv.title}] ` : '';
+      banner.classList.add('running');
+      textEl.innerHTML = `<span class="pulse"></span>${esc(prefix + running.icon + ' ' + running.title)}`;
+      timerEl.textContent = fmtMs(Math.max(0, Date.now() - Math.round(running.started_at * 1000)));
+    } else {
+      banner.classList.remove('running');
+      const last = visibleItems[visibleItems.length - 1];
+      if (last) {
+        const conv = store.conversations.find(c => c.id === last.conv_id);
+        const prefix = conv ? `[${conv.title}] ` : '';
+        textEl.textContent = `最近完成：${prefix}${last.icon} ${last.title}`;
+        timerEl.textContent = fmtMs(last.duration_ms);
+      } else {
+        textEl.textContent = '空闲待命 · 等待 Gemini Desktop 调用工具…';
+        timerEl.textContent = '';
+      }
+    }
+  }
+
+  renderConvStrip(visibleConvs, curId) {
+    const strip = this.doc.getElementById('convStrip');
+    if (!strip) return;
+    const totalCalls = visibleConvs.reduce((s, c) => s + (c.stats?.total || 0), 0);
+    const pills = [
+      `<div class="conv-pill ${curId === '__all__' ? 'selected' : ''}" data-act="select-conv" data-cid="__all__">
+        <span class="name">🗂️ 全部</span><span class="cnt">${totalCalls}</span>
+      </div>`
+    ];
+    for (const c of visibleConvs) {
+      const isRun = (c.stats?.running || 0) > 0;
+      const pinIcon = c.pinned ? '📌 ' : (c.kind === 'verify' ? '🧪 ' : '');
+      pills.push(`
+        <div class="conv-pill ${curId === c.id ? 'selected' : ''}" data-act="select-conv" data-cid="${esc(c.id)}" title="${esc(c.title)}">
+          ${isRun ? '<span class="pulse" style="margin-right:2px;"></span>' : ''}
+          <span class="name">${esc(pinIcon + c.title)}</span>
+          <span class="cnt">${c.stats?.total || 0}</span>
+        </div>
+      `);
+    }
+    strip.innerHTML = pills.join('');
+  }
+
+  renderSidebar(visibleConvs, curId) {
+    const listEl = this.doc.getElementById('sideConvList');
+    if (!listEl) return;
+    if (visibleConvs.length === 0) {
+      listEl.innerHTML = '<div class="empty" style="padding:18px 6px;">暂无对话分组</div>';
+      return;
+    }
+    listEl.innerHTML = visibleConvs.map(c => {
+      const isRun = (c.stats?.running || 0) > 0;
+      const t = new Date((c.updated_at || c.created_at) * 1000).toLocaleTimeString('zh-CN', { hour12: false });
+      const ws = c.workspace_hint ? esc(c.workspace_hint.split('\\').pop() || c.workspace_hint) : '未限定目录';
+      return `
+        <div class="conv-item ${curId === c.id ? 'selected' : ''}" data-act="select-conv" data-cid="${esc(c.id)}">
+          <div class="conv-item-top">
+            <span class="conv-item-title">${isRun ? '<span class="pulse"></span>' : ''}${c.pinned ? '📌 ' : ''}${esc(c.title)}</span>
+            <span class="badge">${c.stats?.total || 0}</span>
+          </div>
+          <div class="conv-item-sub">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${ws}</span>
+            <span>${esc(t)}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  renderConvToolbar(visibleConvs, curId) {
+    const bar = this.doc.getElementById('convToolbar');
+    if (!bar) return;
+    const activeSearch = this.doc.activeElement?.id === 'searchBox';
+    const conv = curId === '__all__' ? null : visibleConvs.find(c => c.id === curId);
+
+    let actionRow = '';
+    if (conv) {
+      const otherConvs = visibleConvs.filter(c => c.id !== conv.id && c.kind !== 'verify');
+      actionRow = `
+        <div class="conv-bar-row">
+          <div class="conv-heading">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${conv.pinned ? '📌 ' : '💬 '}${esc(conv.title)}</span>
+            ${conv.workspace_hint ? `<span class="conv-ws-tag" title="自动识别的项目路径">${esc(conv.workspace_hint)}</span>` : ''}
+          </div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap;">
+            <button class="ghost" data-act="pin-conv" data-cid="${esc(conv.id)}" title="${conv.pinned ? '取消置顶' : '置顶该对话'}">${conv.pinned ? '📌 已置顶' : '📍 置顶'}</button>
+            <button class="ghost" data-act="start-rename" title="重命名此对话">✏️ 改名</button>
+            ${otherConvs.length ? `<button class="ghost" data-act="start-merge" title="将此对话的操作合并到另一个对话">🔀 合并</button>` : ''}
+            <button class="ghost" data-act="copy-md" data-cid="${esc(conv.id)}" title="复制本对话 Markdown 执行摘要">📋 摘要</button>
+            <button class="ghost" data-act="ask-delete" title="删除此对话全部记录">🗑️</button>
+          </div>
+        </div>
+      `;
+    } else {
+      actionRow = `
+        <div class="conv-bar-row">
+          <div class="conv-heading"><span>🗂️ 全部对话操作汇总（${visibleConvs.length} 个对话）</span></div>
+          <div style="display:flex;gap:4px;">
+            <button class="ghost" data-act="copy-md" data-cid="__all__">📋 复制全部摘要</button>
+            <button class="ghost" data-act="ask-delete">🗑️ 清空历史</button>
+          </div>
+        </div>
+      `;
+    }
+
+    let inlineHtml = '';
+    if (this.inlineMode === 'rename' && conv) {
+      inlineHtml = `
+        <div class="inline-panel">
+          <input id="renameInput" data-cid="${esc(conv.id)}" value="${esc(conv.title)}" style="flex:1;min-width:0;" placeholder="输入对话名称（回车保存）">
+          <button class="primary" data-act="save-rename">保存</button>
+          <button data-act="cancel-inline">取消</button>
+        </div>
+      `;
+    } else if (this.inlineMode === 'merge' && conv) {
+      const otherConvs = visibleConvs.filter(c => c.id !== conv.id && c.kind !== 'verify');
+      inlineHtml = `
+        <div class="inline-panel">
+          <span>合并到：</span>
+          <select id="mergeTargetSelect" style="flex:1;min-width:0;">
+            ${otherConvs.map(o => `<option value="${esc(o.id)}">${esc(o.title)}</option>`).join('')}
+          </select>
+          <button class="primary" data-act="confirm-merge" data-cid="${esc(conv.id)}">确认合并</button>
+          <button data-act="cancel-inline">取消</button>
+        </div>
+      `;
+    } else if (this.inlineMode === 'confirm_delete') {
+      const targetId = conv ? conv.id : '__all__';
+      const label = conv ? `确定删除「${conv.title}」吗？` : '确定清空全部未置顶对话记录吗？';
+      inlineHtml = `
+        <div class="inline-panel" style="border-color:var(--err);">
+          <span style="flex:1;">${esc(label)}</span>
+          <button class="danger" data-act="do-delete" data-cid="${esc(targetId)}">确认删除</button>
+          <button data-act="cancel-inline">取消</button>
+        </div>
+      `;
+    }
+
+    const filters = [
+      ['all', '全部'],
+      ['write', '✏️ 改动'],
+      ['cmd', '⚡ 终端'],
+      ['error', '❌ 报错'],
+    ];
+    const filterRow = `
+      <div class="filter-row">
+        <div class="chips">
+          ${filters.map(([k, lbl]) => `<span class="chip ${this.filter === k ? 'active' : ''}" data-act="filter" data-val="${k}">${lbl}</span>`).join('')}
+        </div>
+        ${activeSearch ? '' : `<input id="searchBox" class="search-input" value="${esc(this.search)}" placeholder="过滤路径/命令…">`}
+      </div>
+    `;
+
+    if (activeSearch) {
+      // Preserve focused search input while updating header rows
+      const oldInput = this.doc.getElementById('searchBox');
+      bar.innerHTML = actionRow + inlineHtml + `<div class="filter-row"><div class="chips">${filters.map(([k, lbl]) => `<span class="chip ${this.filter === k ? 'active' : ''}" data-act="filter" data-val="${k}">${lbl}</span>`).join('')}</div><span id="searchSlot"></span></div>`;
+      this.doc.getElementById('searchSlot').replaceWith(oldInput);
+      oldInput.focus();
+    } else {
+      bar.innerHTML = actionRow + inlineHtml + filterRow;
+    }
+  }
+
+  renderFeedOnly(visibleConvsArg, curIdArg) {
+    const feed = this.doc.getElementById('feedPane');
+    if (!feed) return;
+    const visibleConvs = visibleConvsArg || this.getVisibleConvs();
+    const curId = curIdArg || this.effectiveConvId(visibleConvs);
+    const visibleConvSet = new Set(visibleConvs.map(c => c.id));
+    const q = this.search.trim().toLowerCase();
+
+    const filtered = store.items.filter(it => {
+      if (!visibleConvSet.has(it.conv_id)) return false;
+      if (curId !== '__all__' && it.conv_id !== curId) return false;
+      if (this.filter === 'write' && it.category !== 'write') return false;
+      if (this.filter === 'cmd' && it.category !== 'cmd') return false;
+      if (this.filter === 'error' && it.status !== 'error') return false;
+      if (q) {
+        const hay = `${it.title} ${it.subtitle} ${it.result_summary} ${it.tool} ${it.preview}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      feed.innerHTML = `<div class="empty">${
+        visibleConvs.length === 0
+          ? '当 Gemini Desktop 开始读取、搜索、编辑文件或执行终端命令时，会自动按对话归类并实时生成轮次执行摘要。'
+          : '当前筛选条件下没有操作记录（可在上方切换对话或点「➕ 新对话」预建分组）。'
+      }</div>`;
+      return;
+    }
+
+    // Group into Turns (conv_id + turn_index), newest turn first
+    const turnMap = new Map();
+    for (const it of filtered) {
+      const tkey = `${it.conv_id}::${it.turn_index || 1}`;
+      if (!turnMap.has(tkey)) {
+        turnMap.set(tkey, {
+          key: tkey,
+          conv_id: it.conv_id,
+          turn_index: it.turn_index || 1,
+          steps: [],
+          latest_id: it.id,
+        });
+      }
+      const g = turnMap.get(tkey);
+      g.steps.push(it);
+      if (it.id > g.latest_id) g.latest_id = it.id;
+    }
+
+    const turns = Array.from(turnMap.values()).sort((a, b) => b.latest_id - a.latest_id);
+    const otherTargets = visibleConvs.filter(c => c.kind !== 'verify');
+
+    feed.innerHTML = turns.map(t => {
+      const stepsAsc = t.steps.slice().sort((a, b) => a.id - b.id);
+      const isRun = stepsAsc.some(s => s.status === 'running');
+      const totalDur = stepsAsc.reduce((acc, s) => acc + (s.duration_ms || 0), 0);
+      const convObj = store.conversations.find(c => c.id === t.conv_id);
+      const convBadge = curId === '__all__' && convObj ? `<span class="badge" style="color:var(--accent);border-color:var(--accent);">${esc(convObj.title)}</span>` : '';
+      const collapsed = this.collapsedTurns.has(t.key) && !isRun ? 'collapsed' : '';
+      const firstTime = stepsAsc[0]?.time_str || '';
+
+      const moveOptions = otherTargets
+        .filter(c => c.id !== t.conv_id)
+        .map(c => `<option value="${esc(c.id)}">移入：${esc(c.title)}</option>`)
+        .join('');
+
+      const stepsHtml = stepsAsc.slice().reverse().map(s => {
+        const dur = s.status === 'running' ? '执行中…' : fmtMs(s.duration_ms);
+        const sub = [s.subtitle, s.result_summary].filter(Boolean).join(' · ');
+        const openAttr = this.openSteps.has(s.id) ? ' open' : '';
+        const pre = s.preview ? `<pre>${esc(s.preview)}</pre>` : '';
+        return `
+          <details class="step" data-id="${s.id}" data-status="${s.status}"${openAttr}>
+            <summary>
+              <div class="s-row1">
+                <span class="s-title">${esc(s.icon + ' ' + s.title)}</span>
+                <span class="badge ${s.status}">${esc(dur)}</span>
+              </div>
+              <div class="s-row2">
+                <span>${esc(sub)}</span>
+                <span>${esc(s.time_str)} · ${esc(s.tool)}</span>
+              </div>
+            </summary>${pre}
+          </details>
+        `;
+      }).join('');
+
+      return `
+        <div class="turn-card ${isRun ? 'running' : ''} ${collapsed}">
+          <div class="turn-head" data-tkey="${esc(t.key)}">
+            <div class="turn-row1">
+              <div class="turn-title">
+                <span>${collapsed ? '▶' : '▼'} 第 ${t.turn_index} 轮执行摘要</span>
+                ${convBadge}
+              </div>
+              <div class="turn-meta">
+                <span>${esc(firstTime)}</span>
+                <span>· ${isRun ? '运行中' : fmtMs(totalDur)}</span>
+                <select data-act="move-turn" data-cid="${esc(t.conv_id)}" data-tidx="${t.turn_index}" style="padding:1px 4px;font-size:10.5px;" title="把这一轮归类到其他对话">
+                  <option value="">⇄ 归类</option>
+                  <option value="__new__">➕ 拆分为新对话</option>
+                  ${moveOptions}
+                </select>
+              </div>
+            </div>
+            <div class="turn-summary">${esc(summarizeTurn(stepsAsc))}</div>
+          </div>
+          <div class="turn-steps">${stepsHtml}</div>
+        </div>
+      `;
+    }).join('');
+  }
+}
+
+let pipWin = null;
+function renderAllViews() {
+  for (const v of Array.from(store.views)) {
+    if (v.isPip && (!pipWin || pipWin.closed)) {
+      store.views.delete(v);
+      continue;
+    }
+    v.render();
+  }
+}
+
+async function openPipWindow() {
+  if (!('documentPictureInPicture' in window)) {
+    alert('当前浏览器不支持置顶悬浮窗，请使用 Edge 或 Chrome 打开。');
+    return;
+  }
+  if (pipWin && !pipWin.closed) {
+    pipWin.focus();
+    return;
+  }
+  pipWin = await window.documentPictureInPicture.requestWindow({ width: 450, height: 560 });
+  const styleClone = pipWin.document.createElement('style');
+  styleClone.textContent = document.getElementById('hudStyles').textContent;
+  pipWin.document.head.appendChild(styleClone);
+  pipWin.document.body.innerHTML = '<div id="appRoot"></div>';
+  const pipView = new HudView(pipWin.document, true);
+  store.views.add(pipView);
+  pipView.render();
+  pipWin.addEventListener('pagehide', () => store.views.delete(pipView));
+}
+
+const mainView = new HudView(document, false);
+store.views.add(mainView);
+
+setInterval(() => {
+  if (store.items.some(x => x.status === 'running')) {
+    for (const v of store.views) v.renderFocusBanner();
+  }
+}, 200);
+
+async function bootstrap() {
+  try {
+    const r = await fetch('/api/state');
+    const st = await r.json();
+    store.conversations = st.conversations || [];
+    store.items = st.items || [];
+    store.routing = st.routing || store.routing;
+    renderAllViews();
+  } catch {}
+
+  const es = new EventSource('/events');
+  es.onopen = () => { store.online = true; renderAllViews(); };
+  es.onerror = () => { store.online = false; renderAllViews(); };
+  es.onmessage = ev => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'state' && msg.state) {
+        store.conversations = msg.state.conversations || [];
+        store.items = msg.state.items || [];
+        store.routing = msg.state.routing || store.routing;
+      } else if (msg.type === 'upsert' && msg.item) {
+        const idx = store.items.findIndex(x => x.id === msg.item.id);
+        if (idx >= 0) store.items[idx] = msg.item;
+        else store.items.push(msg.item);
+        if (msg.conversation) {
+          const cidx = store.conversations.findIndex(c => c.id === msg.conversation.id);
+          if (cidx >= 0) store.conversations[cidx] = msg.conversation;
+          else store.conversations.unshift(msg.conversation);
+          store.conversations.sort((a, b) => (a.pinned === b.pinned ? 0 : (a.pinned ? -1 : 1)) || ((a.kind === 'verify') - (b.kind === 'verify')) || (b.updated_at - a.updated_at));
+        }
+        if (msg.routing) store.routing = msg.routing;
+      }
+      renderAllViews();
+    } catch {}
+  };
+}
+
+bootstrap();
+</script>
+</body>
+</html>
+"""
+
+
+def _json_response(writer: asyncio.StreamWriter, data: dict[str, Any], status: str = "200 OK") -> None:
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    writer.write(
+        f"HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\n"
+        f"Cache-Control: no-store\r\nConnection: close\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii")
+        + body
+    )
+
+
+async def _handle_monitor_http(hub: ActivityHub, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        request_line = await asyncio.wait_for(reader.readline(), timeout=5)
+        if not request_line:
+            return
+        parts = request_line.decode("latin-1", errors="replace").strip().split(" ")
+        if len(parts) < 2:
+            return
+        method, raw_target = parts[0].upper(), parts[1]
+        path = urllib.parse.urlsplit(raw_target).path
+
+        content_length = 0
+        while True:
+            hdr = await asyncio.wait_for(reader.readline(), timeout=5)
+            if not hdr or hdr in (b"\r\n", b"\n"):
+                break
+            line = hdr.decode("latin-1", errors="replace").strip()
+            if line.lower().startswith("content-length:"):
+                try:
+                    content_length = max(0, min(65536, int(line.partition(":")[2].strip())))
+                except ValueError:
+                    content_length = 0
+
+        body_json: dict[str, Any] = {}
+        if content_length > 0:
+            raw_body = await asyncio.wait_for(reader.readexactly(content_length), timeout=5)
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    body_json = parsed
+            except (UnicodeDecodeError, ValueError):
+                pass
+
+        if method == "GET" and path == "/":
+            body = MONITOR_HTML.encode("utf-8")
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                b"Cache-Control: no-store\r\nConnection: close\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                + body
+            )
+            await writer.drain()
+            return
+
+        if method == "GET" and path == "/api/state":
+            _json_response(writer, hub.full_state())
+            await writer.drain()
+            return
+
+        if method == "POST" and path == "/api/conversations/new":
+            conv = hub.action_new_conversation(
+                title=body_json.get("title"),
+                lock=bool(body_json.get("lock", False)),
+            )
+            _json_response(writer, {"ok": True, "conversation": conv})
+            await writer.drain()
+            return
+
+        if method == "POST" and path == "/api/conversations/routing":
+            hub.action_set_routing(
+                mode=body_json.get("mode"),
+                target_conv_id=body_json.get("target_conv_id", "__keep__"),
+                hide_verify=body_json.get("hide_verify"),
+            )
+            _json_response(writer, {"ok": True, "routing": hub.full_state()["routing"]})
+            await writer.drain()
+            return
+
+        if method == "POST" and path == "/api/conversations/rename":
+            ok = hub.action_rename_conversation(str(body_json.get("conv_id", "")), str(body_json.get("title", "")))
+            _json_response(writer, {"ok": ok})
+            await writer.drain()
+            return
+
+        if method == "POST" and path == "/api/conversations/pin":
+            ok = hub.action_pin_conversation(str(body_json.get("conv_id", "")), bool(body_json.get("pinned", False)))
+            _json_response(writer, {"ok": ok})
+            await writer.drain()
+            return
+
+        if method == "POST" and path == "/api/conversations/delete":
+            ok = hub.action_delete_conversation(str(body_json.get("conv_id", "")))
+            _json_response(writer, {"ok": ok})
+            await writer.drain()
+            return
+
+        if method == "POST" and path == "/api/conversations/merge":
+            ok = hub.action_merge_conversation(
+                str(body_json.get("source_conv_id", "")),
+                str(body_json.get("target_conv_id", "")),
+            )
+            _json_response(writer, {"ok": ok})
+            await writer.drain()
+            return
+
+        if method == "POST" and path == "/api/turns/move":
+            ok = hub.action_move_turn(
+                str(body_json.get("conv_id", "")),
+                int(body_json.get("turn_index", 1)),
+                str(body_json.get("target_conv_id", "")),
+            )
+            _json_response(writer, {"ok": ok})
+            await writer.drain()
+            return
+
+        if method == "POST" and path == "/api/clear":
+            hub.action_clear(str(body_json.get("scope", "all")))
+            _json_response(writer, {"ok": True})
+            await writer.drain()
+            return
+
+        if method == "GET" and path == "/events":
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+                b"Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+            )
+            await writer.drain()
+            async with hub.subscribe() as queue:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(queue.get(), timeout=15)
+                        writer.write(chunk.encode("utf-8"))
+                    except asyncio.TimeoutError:
+                        writer.write(b": keepalive\n\n")
+                    await writer.drain()
+            return
+
+        writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+    except (asyncio.TimeoutError, ConnectionError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+
+@asynccontextmanager
+async def run_monitor_server(hub: ActivityHub, port: int = MONITOR_PORT):
+    server = await asyncio.start_server(
+        lambda r, w: _handle_monitor_http(hub, r, w),
+        host=MONITOR_HOST,
+        port=port,
+    )
+    try:
+        yield server
+    finally:
+        hub.flush_to_disk()
+        server.close()
+        await server.wait_closed()

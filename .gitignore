@@ -1,0 +1,10 @@
+config.json
+file-scope.json
+.venv/
+.private/
+__pycache__/
+bin/
+previous-pilot/
+*.log
+*.token
+*.key

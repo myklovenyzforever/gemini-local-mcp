@@ -1,0 +1,2 @@
+fastmcp==4.2.5
+Send2Trash==2.2.0
