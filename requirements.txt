@@ -1,3 +1,11 @@
+# Core MCP server & OAuth 2.1 gateway
 fastmcp==4.2.5
+cryptography>=44.0.0
+httpx2>=2.16.0
+
+# Windows native integration (Recycle Bin & Job Object process-tree management)
 Send2Trash==2.2.0
+pywin32>=311; sys_platform == "win32"
+
+# Native PDF text & bookmark extraction (optional; other 35 tools work without it)
 pypdf>=5.0.0
