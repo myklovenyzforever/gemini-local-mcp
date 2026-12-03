@@ -11,10 +11,13 @@
 ## 核心特性
 
 - **100% 官方标准接入**：基于 FastMCP（Streamable HTTP）+ 本机单用户 Keycloak（OAuth 2.1 + PKCE）+ Cloudflare Tunnel HTTPS 转发，兼容 Google Account Linking 表单/Basic 双鉴权与浏览器平滑回跳，零抓包、零逆向、零封号风险。
-- **19 项 Antigravity 级本地工具**：
-  - **高效只读探索（9 项，`readOnlyHint: true`）**：`directory_tree`（目录树，自动跳过 `.git`/`node_modules`/`.venv`）、`search_text`（全文/正则代码搜索）、`search_names`、`file_outline`（AST/正则符号行号大纲）、`read_text`（支持按行切片与行号，上限 256 KiB）、`read_files_batch`（单次并行读 12 个片段）、`list_directory`、`file_info`、`read_file_chunk`。
-  - **精准局部与跨文件原子编辑（8 项，显著减少确认弹窗）**：`edit_text`（单文件多块局部替换，保留 CRLF/LF 并返回 unified diff）、`apply_edits`（单次原子编辑/新建最多 15 个文件，先全量校验、任一失败自动回滚，将多次确认合并为 1 次）、`write_text`、`write_file_chunk`、`create_directory`、`copy_path`、`move_path`（支持跨盘迁移）、`recycle_path`（移入 Windows 回收站）。
-  - **本地终端执行（2 项）**：`run_local_task`（只读预设检查）+ `run_command`（UTF-8 无乱码 PowerShell / cmd 终端，超时自动清理整个子进程树）。
+- **36 项全栈本地增强工具（23 项零打扰只读工具 + 13 项精准写/控工具）**：
+  - **高效代码与文件探索（11 项，`readOnlyHint: true`）**：`directory_tree`、`search_text`、`search_names`、`file_outline`、`read_text`（支持按行切片与行号）、`read_files_batch`（单次并行读 12 个片段）、`list_directory`、`file_info`、`read_file_chunk`、`compare_files`（文件/目录递归对比）、`git_status_diff`（免弹窗只读 Git 状态/日志/Diff）。
+  - **Office / PDF 文档直读与只读数据库（2 项，`readOnlyHint: true`）**：`read_document`（免写临时脚本直接提取 `.docx` 标题/表格/批注/内嵌图清单、`.xlsx`/`.csv`/`.tsv` 多工作表行列、`.pptx` 幻灯片与演讲者备注、`.pdf` 大纲与正文）、`query_sqlite`（强制只读 URI + Authorizer 锁定的 SQLite 结构浏览与 SQL 查询）。
+  - **多模态视觉看图、双屏截屏与剪贴板交互（4 项）**：`view_image`（向 Gemini 原生返回本地 `.png/.jpg/.webp/.gif/.bmp` 或 `.docx/.pptx/.zip` 内嵌插图视觉块）、`capture_screen`（高分屏多显示器截屏或按窗口标题抓取指定软件画面）、`read_clipboard`（直接读取剪贴板文本或 `Win+Shift+S` 刚截好的图片）、`write_clipboard`（一键写入系统剪贴板）。
+  - **精准局部编辑与安全归档（10 项）**：`edit_text`、`apply_edits`（单次原子编辑/新建最多 15 个文件，任一失败自动回滚）、`write_text`、`write_file_chunk`、`create_directory`、`copy_path`、`move_path`、`recycle_path`（移入回收站）、`inspect_archive`（只读查看压缩包/Office 包内容）、`manage_archive`（创建或防 Zip-Slip 安全解压 `.zip`/`.tar.gz`）。
+  - **终端、Windows 作业级后台长任务与系统诊断（6 项）**：`run_local_task`、`run_command`（同步 UTF-8 终端）、`background_job_control` + `background_job_status`（基于 Windows Job Object 进程树托管的异步长耗时任务与非阻塞日志轮询）、`system_diagnostics`（系统/内存/磁盘/显示器/开发工具链概览）、`inspect_processes_ports`（本地端口占用与进程内存排查）。
+  - **安全网页抓取与跨对话持久记忆（3 项）**：`http_fetch`（自动识别系统代理、逐跳校验公网 IP 防 SSRF/DNS 重绑定的只读网页与接口抓取）、`memory_read` + `memory_write`（跨聊天持久保存用户偏好、常用目录与项目规范）。
 - **产品级本地实时工作台 & 置顶悬浮窗（`127.0.0.1:17662`）**：
   - 彻底解决 Gemini Desktop 多步工具调用期间“黑盒看不见进度”的痛点；
   - 物理绑定 `127.0.0.1` 本地回环，绝不通过公网隧道暴露；
@@ -36,7 +39,7 @@ Gemini Desktop / Web / Mobile
 Cloudflare Tunnel (cloudflared)
         │  127.0.0.1 loopback only
         ├──► 127.0.0.1:17661  Keycloak (单用户本地身份认证)
-        └──► 127.0.0.1:17658  FastMCP Server (server.py + drive_files.py)
+        └──► 127.0.0.1:17658  FastMCP Server (server.py + drive_files.py + power_tools.py)
                                    │
                                    └──► 127.0.0.1:17662  Live Activity HUD (仅本机可见，支持置顶悬浮窗)
 ```
@@ -103,7 +106,7 @@ Register-ScheduledTask -TaskName 'GeminiLocalMcpAutoStart' -Action $action -Trig
 
 ## 本地自检与端到端验证
 
-无需公网配置即可在克隆仓库后直接运行完整离线自检（覆盖全部 19 项工具、全盘敏感目录拦截、多对话工作台 API 与安全边界）：
+无需公网配置即可在克隆仓库后直接运行完整离线自检（覆盖全部 36 项工具、全盘敏感目录与 NTFS 短路径拦截、多对话工作台 API 及安全边界）：
 
 ```powershell
 .\.venv\Scripts\python.exe .\verify_local.py

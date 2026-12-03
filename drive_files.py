@@ -107,6 +107,11 @@ def _norm_prefix(path: Path) -> str:
     return os.path.normcase(os.path.abspath(str(path))).rstrip("\\/")
 
 
+def _scope_prefixes(path: Path) -> set[str]:
+    # NTFS short names can denote the same protected directory as its long name.
+    return {_norm_prefix(path), _norm_prefix(Path(os.path.realpath(path)))}
+
+
 def _detect_newline(text: str) -> str:
     return "\r\n" if "\r\n" in text else "\n"
 
@@ -200,21 +205,19 @@ class ScopedFiles:
         self.all_drives = all_drives
         self.roots = [r.absolute() for r in roots] if roots else [self.root]
         self.multi_root = self.all_drives or len(self.roots) > 1
-        self._excluded_norms = sorted({_norm_prefix(p) for p in (excluded_paths or [])})
+        self._excluded_norms = sorted({prefix for path in (excluded_paths or []) for prefix in _scope_prefixes(path)})
         self.lock = threading.Lock()
         self.checked_directory(self.root)
 
     def _is_excluded(self, path: Path) -> bool:
         if not self._excluded_norms:
             return False
-        norm = _norm_prefix(path)
-        return any(norm == ex or norm.startswith(ex + "\\") for ex in self._excluded_norms)
+        return any(norm == ex or norm.startswith(ex + "\\") for norm in _scope_prefixes(path) for ex in self._excluded_norms)
 
     def _contains_excluded(self, path: Path) -> bool:
         if not self._excluded_norms:
             return False
-        norm = _norm_prefix(path)
-        return any(ex == norm or ex.startswith(norm + "\\") for ex in self._excluded_norms)
+        return any(ex == norm or ex.startswith(norm + "\\") for norm in _scope_prefixes(path) for ex in self._excluded_norms)
 
     def _check_not_excluded(self, path: Path) -> None:
         if self._is_excluded(path):

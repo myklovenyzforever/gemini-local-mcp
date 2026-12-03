@@ -29,8 +29,30 @@ SYSTEM_VERIFY_CONV_ID = "conv_system_verify"
 VERIFY_FILE_PREFIXES = ("oauth-check-", "mcp-local-check-")
 HISTORY_VERSION = 3
 
-WRITE_TOOLS = {"edit_text", "apply_edits", "write_text", "write_file_chunk", "create_directory", "copy_path", "move_path", "recycle_path"}
-CMD_TOOLS = {"run_command", "run_local_task"}
+WRITE_TOOLS = {
+    "edit_text", "apply_edits", "write_text", "write_file_chunk", "create_directory", "copy_path",
+    "move_path", "recycle_path", "write_clipboard", "manage_archive", "memory_write",
+}
+CMD_TOOLS = {"run_command", "run_local_task", "background_job_control", "background_job_status"}
+POWER_TOOL_LABELS = {
+    "read_document": ("📑", "读取文档"),
+    "view_image": ("🖼️", "查看图片"),
+    "capture_screen": ("📸", "截取屏幕"),
+    "read_clipboard": ("📋", "读取剪贴板"),
+    "write_clipboard": ("📋", "写入剪贴板"),
+    "compare_files": ("↔️", "对比文件"),
+    "git_status_diff": ("🔀", "查看 Git 变更"),
+    "inspect_archive": ("📦", "查看压缩包"),
+    "manage_archive": ("📦", "管理压缩包"),
+    "query_sqlite": ("🗃️", "查询 SQLite"),
+    "background_job_control": ("⚙️", "控制后台任务"),
+    "background_job_status": ("⏱️", "查看后台任务"),
+    "system_diagnostics": ("🖥️", "系统诊断"),
+    "inspect_processes_ports": ("🔌", "查看进程与端口"),
+    "http_fetch": ("🌐", "获取网页"),
+    "memory_read": ("📓", "读取备忘"),
+    "memory_write": ("📝", "更新备忘"),
+}
 
 
 def _short(val: Any, limit: int = 90) -> str:
@@ -40,9 +62,7 @@ def _short(val: Any, limit: int = 90) -> str:
 
 def extract_workspace_hint(tool_name: str, args: dict[str, Any]) -> str:
     candidates: list[str] = []
-    if tool_name == "run_command" and args.get("cwd"):
-        candidates.append(str(args["cwd"]))
-    for key in ("path", "source", "destination"):
+    for key in ("cwd", "repo_path", "path", "source", "destination", "left_path", "right_path", "db_path", "target_path", "archive_path"):
         if isinstance(args.get(key), str) and args[key].strip():
             candidates.append(args[key].strip())
     if not candidates and tool_name == "read_files_batch":
@@ -62,7 +82,7 @@ def extract_workspace_hint(tool_name: str, args: dict[str, Any]) -> str:
     if not parts:
         return ""
     has_drive = len(parts[0]) == 2 and parts[0][1] == ":"
-    if tool_name != "run_command" and not raw.endswith("\\") and PureWindowsPath(parts[-1]).suffix:
+    if tool_name not in ("run_command", "background_job_control", "git_status_diff") and not raw.endswith("\\") and PureWindowsPath(parts[-1]).suffix:
         parts.pop()
     if has_drive:
         parts[0] = parts[0].upper()
@@ -125,7 +145,7 @@ def infer_auto_title(tool_name: str, args: dict[str, Any], workspace_hint: str) 
         "run_command": "终端命令执行",
         "run_local_task": "语法与哈希检查",
     }
-    act = action_map.get(tool_name, "本地操作")
+    act = action_map.get(tool_name) or POWER_TOOL_LABELS.get(tool_name, ("", "本地操作"))[1]
     return f"{ws_label} · {act}" if ws_label else act
 
 
@@ -184,12 +204,174 @@ def describe_tool_call(name: str, args: dict[str, Any]) -> tuple[str, str, str, 
         cmd = _short(args.get("command", ""), 72)
         cwd = args.get("cwd") or "默认目录"
         return "⚡", f"执行终端命令：{cmd}", f"目录：{cwd} · {args.get('shell', 'powershell')}", "cmd"
+    if name in POWER_TOOL_LABELS:
+        return _describe_power_call(name, args)
     return "🔧", f"调用工具：{name}", _short(json.dumps(args, ensure_ascii=False), 80), "read"
+
+
+def _display_url(value: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        return _short(urllib.parse.urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", "")), 120)
+    except ValueError:
+        return "无效网址"
+
+
+def _describe_power_call(name: str, args: dict[str, Any]) -> tuple[str, str, str, str]:
+    icon, title = POWER_TOOL_LABELS[name]
+    category = "write" if name in WRITE_TOOLS else "cmd" if name in CMD_TOOLS else "read"
+    path = args.get("path") or ""
+    subtitle = ""
+    if name == "read_document":
+        subtitle = f"工作表：{args['sheet']}" if args.get("sheet") else "文档文本与表格"
+    elif name == "view_image":
+        subtitle = args.get("archive_member") or "原始图片文件"
+    elif name == "capture_screen":
+        subtitle = "按窗口标题截取" if args.get("window_title") else f"显示器 {args.get('monitor', 1)}"
+    elif name == "read_clipboard":
+        subtitle = "含图片" if args.get("include_image", True) else "仅文本与文件列表"
+    elif name == "write_clipboard":
+        subtitle = f"{len(args.get('text') or '')} 字符"
+    elif name == "compare_files":
+        path = f"{args.get('left_path', '')} ↔ {args.get('right_path', '')}"
+    elif name == "git_status_diff":
+        path = args.get("repo_path") or "默认目录"
+        subtitle = "暂存区" if args.get("staged") else "工作区"
+    elif name == "inspect_archive":
+        subtitle = f"筛选：{args.get('pattern', '*')}"
+    elif name == "manage_archive":
+        title = "打包归档" if args.get("action") == "create" else "解压归档"
+        path = args.get("archive_path") or ""
+        subtitle = f"目标：{args.get('target_path', '')}"
+    elif name == "query_sqlite":
+        path = args.get("db_path") or ""
+        subtitle = "只读 SQL" if args.get("sql") else "表和视图结构"
+    elif name == "background_job_control":
+        title = "停止后台任务" if args.get("action") == "stop" else "启动后台任务"
+        subtitle = args.get("job_id") or args.get("command") or ""
+    elif name == "background_job_status":
+        subtitle = args.get("job_id") or "列出任务"
+    elif name == "system_diagnostics":
+        subtitle = "系统、内存、授权磁盘和工具版本"
+    elif name == "inspect_processes_ports":
+        modes = {"both": "进程和端口", "ports": "监听端口", "processes": "进程"}
+        subtitle = f"端口 {args['port']}" if args.get("port") else modes.get(args.get("mode", "both"), "")
+    elif name == "http_fetch":
+        path = _display_url(args.get("url") or "")
+        subtitle = args.get("method") or "GET"
+    elif name == "memory_read":
+        subtitle = args.get("key") or args.get("tag") or args.get("query") or "列出备忘"
+    elif name == "memory_write":
+        title = "删除备忘" if args.get("action") == "delete" else "保存备忘"
+        subtitle = args.get("key") or ""
+    return icon, f"{title}：{_short(path, 120)}" if path else title, _short(subtitle), category
+
+
+def _summarize_power_result(name: str, data: dict) -> tuple[str, str]:
+    if name == "read_document":
+        kind = data.get("format", "").upper()
+        if "slides" in data:
+            slides = data["slides"]
+            return f"读取 {len(slides)} / {data.get('total_slides')} 页幻灯片", "\n\n".join(
+                f"第 {slide.get('number')} 页\n{slide.get('text') or ''}\n" + "\n".join(slide.get("tables") or [])
+                + (f"\n演讲者备注：{slide['notes']}" if slide.get("notes") else "") for slide in slides
+            )
+        if "pages" in data:
+            pages = data["pages"]
+            return f"读取 {len(pages)} / {data.get('total_pages')} 页 PDF", "\n\n".join(
+                f"第 {page.get('page')} 页\n{page.get('text')}" for page in pages
+            )
+        if "rows" in data:
+            return f"{kind} · 读取 {len(data['rows'])} / {data.get('total_rows')} 行", data.get("markdown") or ""
+        comments = "\n".join(f"批注：{comment.get('text')}" for comment in data.get("comments", []))
+        return f"{kind} · {len(data.get('paragraphs', []))} 段 · {len(data.get('tables', []))} 张表", "\n".join(
+            part for part in (data.get("text"), comments) if part
+        )
+    if name in ("view_image", "capture_screen") or (name == "read_clipboard" and data.get("kind") == "image"):
+        if "width" in data and "height" in data:
+            source = data.get("archive_member") or data.get("path") or data.get("source") or "剪贴板"
+            return f"图像 {data['width']} × {data['height']} · {data.get('bytes', 0)} 字节", str(source)
+        return "已返回图像", ""
+    if name == "read_clipboard":
+        if data.get("kind") == "files":
+            paths = data.get("files") or []
+            return f"剪贴板 · {len(paths)} 个路径", "\n".join(paths[:30])
+        if data.get("kind") == "text":
+            value = data.get("text") or ""
+            return f"剪贴板 · {len(value)} 字符", value
+        return "剪贴板为空", ""
+    if name == "write_clipboard":
+        return f"已复制 {data.get('chars', 0)} 字符", ""
+    if name == "compare_files":
+        if data.get("kind") == "directory":
+            labels = (("仅左侧", "only_in_left"), ("仅右侧", "only_in_right"), ("内容变更", "modified"))
+            report = "\n".join(f"{label}：{path}" for label, field in labels for path in (data.get(field) or [])[:20])
+            return f"目录对比 · {data.get('identical_count', 0)} 个文件相同", report
+        return ("文件相同" if data.get("identical") else "文件不同"), data.get("diff") or "\n".join(
+            f"{label}：{data[side].get('bytes')} 字节 · SHA-256 {data[side].get('sha256')}"
+            for label, side in (("左侧", "left"), ("右侧", "right")) if side in data
+        )
+    if name == "git_status_diff":
+        return "已获取 Git 状态与差异", "\n".join(data.get(key) or "" for key in ("status", "stat", "diff", "log")).strip()
+    if name == "inspect_archive":
+        entries = data.get("entries") or []
+        return f"压缩包 · {len(entries)} 项", "\n".join(f"{item.get('name')} · {item.get('size', 0)} 字节" for item in entries[:35])
+    if name == "manage_archive":
+        label = "打包" if data.get("action") == "create" else "解压"
+        return f"{label} {data.get('files', 0)} 个文件", data.get("path") or data.get("archive_path") or ""
+    if name == "query_sqlite":
+        if "tables" in data:
+            tables = data["tables"]
+            return f"SQLite · {len(tables)} 个表或视图", "\n".join(
+                f"{table.get('name')} · {table.get('row_count')} 行" for table in tables[:35]
+            )
+        rows = data.get("rows") or []
+        return f"SQLite · 返回 {len(rows)} 行", "\n".join(
+            " | ".join(_short(value, 120) for value in row) for row in [data.get("columns", []), *rows[:20]]
+        )
+    if name in ("background_job_control", "background_job_status"):
+        states = {"running": "运行中", "stopped": "已停止", "completed": "已完成", "failed": "执行失败"}
+        if "jobs" in data:
+            jobs = data["jobs"]
+            return f"{len(jobs)} 个后台任务", "\n".join(
+                f"{job.get('job_id')} · {states.get(job.get('status'), '未知状态')}" for job in jobs
+            )
+        return states.get(data.get("status"), "后台任务"), "\n".join(
+            part for part in (data.get("job_id"), data.get("stdout"), data.get("stderr")) if part
+        )
+    if name == "system_diagnostics":
+        memory = data.get("memory") or {}
+        tools = data.get("cli_versions") or {}
+        return "已获取系统诊断", "\n".join([
+            f"{data.get('os')} {data.get('release')} · {data.get('architecture')} · {data.get('cpu_count')} 核",
+            f"内存：{memory.get('available_gb')} / {memory.get('total_gb')} GiB 可用",
+            *(f"{drive.get('drive')} {drive.get('free_gb')} GiB 可用" for drive in data.get("drives", [])),
+            " · ".join(f"{tool} {version}" for tool, version in tools.items() if version),
+        ])
+    if name == "inspect_processes_ports":
+        ports, processes = data.get("ports", []), data.get("processes", [])
+        return f"{len(ports)} 个端口 · {len(processes)} 个进程", "\n".join([
+            *(f"{item.get('protocol')} {item.get('port')} · {item.get('name') or item.get('pid')}" for item in ports[:20]),
+            *(f"{item.get('name')} · {item.get('memory_kb')} KiB" for item in processes[:15]),
+        ])
+    if name == "http_fetch":
+        title = data.get("title") or _display_url(data.get("final_url") or "")
+        return f"HTTP {data.get('status_code')} · {title}", data.get("content") or ""
+    if name == "memory_read":
+        entries = data.get("entries") or []
+        return f"读取 {len(entries)} 条备忘", "\n".join(
+            f"{entry.get('key')} · {_short(entry.get('content'), 200)}" for entry in entries[:20]
+        )
+    label = "已删除备忘" if data.get("deleted") else "未找到备忘" if data.get("action") == "delete" else "已保存备忘"
+    return label, data.get("key") or ""
 
 
 def summarize_result(name: str, data: Any) -> tuple[str, str]:
     if not isinstance(data, dict):
         return "已完成", _short(data, MAX_PREVIEW_CHARS)
+    if name in POWER_TOOL_LABELS:
+        summary, preview = _summarize_power_result(name, data)
+        return _short(summary, 120), preview[:MAX_PREVIEW_CHARS]
 
     if name == "list_directory":
         entries = data.get("entries") or []
@@ -892,6 +1074,23 @@ class ActivityMonitorMiddleware(Middleware):
                     break
             self.hub.finish_call(call_id, error=err_text or "Tool returned error")
         else:
+            if structured is None:
+                fallback = None
+                for block in getattr(result, "content", None) or []:
+                    text = getattr(block, "text", None)
+                    if not isinstance(text, str):
+                        continue
+                    if fallback is None and text.strip():
+                        fallback = text
+                    try:
+                        parsed = json.loads(text)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(parsed, dict):
+                        structured = parsed
+                        break
+                if structured is None:
+                    structured = fallback
             self.hub.finish_call(call_id, data=structured)
         return result
 

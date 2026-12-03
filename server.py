@@ -1,16 +1,14 @@
 import argparse
 import asyncio
-import base64
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
 import uuid
 import winreg
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -26,6 +24,8 @@ from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
 from activity_monitor import ActivityHub, ActivityMonitorMiddleware, run_monitor_server
 from connected_app_oauth import ConnectedAppOAuthProxy, GOOGLE_RELAY_HOSTS
 from drive_files import ScopedFiles, list_mounted_drives
+from power_jobs import shell_command
+from power_tools import register_power_tools
 from settings import BASE, config_port, load_config, public_origin
 
 
@@ -144,7 +144,13 @@ def build_server_instructions(scope: ScopeConfig) -> str:
         "and bundle multi-file changes into ONE `apply_edits` call instead of calling `write_text` repeatedly.\n"
         "3. Verify changes with `run_command` (PowerShell/cmd, pass explicit `cwd` inside the project folder) "
         "to run tests, linters, builds, git status/diff, or scripts before reporting completion.\n"
-        "4. Respect safety boundaries: `recycle_path` moves files to the Windows Recycle Bin; NTFS symlinks/junctions "
+        "4. Use read_document for Office files and PDFs, and view_image, capture_screen or read_clipboard for vision. "
+        "Use write_clipboard to copy text. Compare revisions with git_status_diff and compare_files. "
+        "Use inspect_archive and manage_archive for bundles, and query_sqlite for read-only data inspection.\n"
+        "5. Start or stop long commands with background_job_control and check them with background_job_status. "
+        "Use system_diagnostics and inspect_processes_ports for local troubleshooting, http_fetch for public web content, "
+        "and memory_read and memory_write for reusable notes.\n"
+        "6. Respect safety boundaries: `recycle_path` moves files to the Windows Recycle Bin; NTFS symlinks/junctions "
         "and protected system/credential paths are blocked."
     )
 
@@ -178,16 +184,29 @@ def create_server(
     root: Path | ScopeConfig = PILOT,
     *,
     activity_hub: ActivityHub | None = None,
+    storage_dir: Path | None = None,
 ) -> FastMCP:
     scope = root if isinstance(root, ScopeConfig) else ScopeConfig(default_root=root, all_drives=False, roots=(root,))
     mw = [ActivityMonitorMiddleware(activity_hub)] if activity_hub is not None else None
-    mcp = FastMCP("Windows local MCP", instructions=build_server_instructions(scope), auth=auth, middleware=mw)
+
+    @asynccontextmanager
+    async def lifespan(_server: FastMCP):
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(job_manager.shutdown)
+
+    mcp = FastMCP("Windows local MCP", instructions=build_server_instructions(scope), auth=auth, middleware=mw, lifespan=lifespan)
+    excluded = [*scope.excluded_paths, PRIVATE]
+    if scope.all_drives or any(BASE.is_relative_to(path) for path in (scope.roots or (scope.default_root,))):
+        excluded.append(BASE)
     files = ScopedFiles(
         scope.default_root,
         all_drives=scope.all_drives,
         roots=list(scope.roots) if scope.roots else None,
-        excluded_paths=list(scope.excluded_paths) if scope.excluded_paths else None,
+        excluded_paths=excluded,
     )
+    job_manager = register_power_tools(mcp, files, storage_dir=storage_dir)
 
     for tool in (
         files.list_directory,
@@ -279,17 +298,7 @@ def create_server(
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
 
-        if shell == "powershell":
-            ps_exe = shutil.which("pwsh") or shutil.which("powershell.exe") or "powershell.exe"
-            preamble = (
-                "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); "
-                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
-                "$OutputEncoding = [Text.UTF8Encoding]::new($false);\n"
-            )
-            encoded = base64.b64encode((preamble + command).encode("utf-16le")).decode("ascii")
-            args = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
-        else:
-            args = ["cmd.exe", "/d", "/c", command]
+        args = shell_command(command, shell)
 
         started = time.monotonic()
         proc = subprocess.Popen(
@@ -439,7 +448,7 @@ def main() -> None:
             gemini_client_id=auth.gemini_client_id,
         )
 
-    app_server = create_server(auth, scope, activity_hub=hub)
+    app_server = create_server(auth, scope, activity_hub=hub, storage_dir=None if args.local_test else PRIVATE)
 
     async def serve() -> None:
         if monitor_port:

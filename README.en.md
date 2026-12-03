@@ -11,10 +11,13 @@ Bring an **Antigravity / Cursor-class local Windows agent workflow** to **Google
 ## Key Features
 
 - **100% Standards-Compliant Integration**: Built on FastMCP (Streamable HTTP) + single-user local Keycloak (OAuth 2.1 + PKCE) + Cloudflare Tunnel HTTPS ingress. Supports both `client_secret_basic` and Google Account Linking form-post token exchange with zero cookie scraping or private API hacks.
-- **19 Antigravity-Grade Local Tools**:
-  - **9 Read-Only Exploration Tools (`readOnlyHint: true`)**: `directory_tree`, `search_text` (regex/literal content grep), `search_names`, `file_outline` (AST/regex symbol line ranges), `read_text` (1-based line slicing up to 256 KiB), `read_files_batch` (up to 12 slices in 1 call), `list_directory`, `file_info`, and `read_file_chunk`.
-  - **8 Surgical & Multi-File Atomic Edit Tools**: `edit_text` (multi-hunk surgical replacement preserving CRLF/LF + unified diff), `apply_edits` (atomic multi-file edit/create up to 15 files with full rollback on validation failure — collapsing N confirmation prompts into 1), `write_text`, `write_file_chunk`, `create_directory`, `copy_path`, `move_path` (including cross-drive moves), and `recycle_path` (Windows Recycle Bin).
-  - **2 Local Execution Tools**: `run_local_task` (preset safe checks) + `run_command` (UTF-8 PowerShell / `cmd` with process-tree timeout cleanup).
+- **36 Full-Stack Local Power Tools (23 Zero-Prompt Read-Only + 13 Controlled Write/Exec)**:
+  - **11 Code, File & Git Exploration Tools (`readOnlyHint: true`)**: `directory_tree`, `search_text`, `search_names`, `file_outline`, `read_text`, `read_files_batch` (up to 12 slices/call), `list_directory`, `file_info`, `read_file_chunk`, `compare_files` (file & directory diff), and `git_status_diff` (read-only status/log/diff).
+  - **2 Native Office/PDF & SQLite Tools (`readOnlyHint: true`)**: `read_document` (`.docx` headings/tables/comments/media, `.xlsx`/`.csv`/`.tsv` sheets, `.pptx` slides/notes, `.pdf` bookmarks & text) and `query_sqlite` (strictly read-only URI + SQLite authorizer).
+  - **4 Multimodal Vision, Screen & Clipboard Tools**: `view_image` (returns native MCP `Image` blocks from disk or embedded `.docx/.pptx/.zip` media), `capture_screen` (DPI-aware multi-monitor or window-title screenshot), `read_clipboard` (text, file drops, or `Win+Shift+S` snipped image), and `write_clipboard`.
+  - **10 Surgical Edit & Safe Archive Tools**: `edit_text`, `apply_edits` (atomic multi-file edit/create up to 15 files with full rollback), `write_text`, `write_file_chunk`, `create_directory`, `copy_path`, `move_path`, `recycle_path`, `inspect_archive`, and `manage_archive` (Zip-Slip & link hardened `.zip`/`.tar.gz`).
+  - **6 Terminal, Background Job & System Diagnostics Tools**: `run_local_task`, `run_command`, `background_job_control` + `background_job_status` (Windows Job Object process-tree background runner + async log polling), `system_diagnostics`, and `inspect_processes_ports`.
+  - **3 Safe Web Fetch & Persistent Memory Tools**: `http_fetch` (system-proxy aware, per-hop IP-pinned SSRF protection) and `memory_read` + `memory_write` (cross-conversation persistent notes).
 - **Product-Grade Live Execution Workbench & Always-on-Top PiP HUD (`127.0.0.1:17662`)**:
   - Solves Gemini Desktop's opaque multi-tool spinner by streaming real-time tool progress over SSE strictly on loopback (`127.0.0.1:17662`, never exposed publicly);
   - Full interactive parity inside Chrome/Edge **Document Picture-in-Picture Always-on-Top mini window**;
@@ -35,7 +38,7 @@ python -m venv .venv
 # Initialize config.json and safe starter file-scope.json (./pilot)
 .\scripts\init-config.ps1 -PublicUrl "https://mcp.yourdomain.com"
 
-# Run full offline unit & integration verification (19 tools + security + multi-conversation HUD)
+# Run full offline unit & integration verification (36 tools + security + multi-conversation HUD)
 .\.venv\Scripts\python.exe .\verify_local.py
 ```
 
