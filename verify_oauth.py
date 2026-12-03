@@ -81,7 +81,7 @@ def verify(client, client_auth="none", *, origin, registered=None, callback=CALL
     resource_url = f"{origin}/mcp"
     metadata = client.get(f"{origin}/.well-known/oauth-authorization-server").raise_for_status().json()
     assert "S256" in metadata["code_challenge_methods_supported"]
-    headers = {"Accept": "application/json, text/event-stream"}
+    headers = {"Accept": "application/json, text/event-stream", "X-MCP-System-Verify": "1"}
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "oauth-verification", "version": "1"},
     }}

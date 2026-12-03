@@ -7,7 +7,7 @@ import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from fastmcp.server.dependencies import get_access_token, get_http_headers
@@ -26,6 +26,8 @@ WORKSPACE_SWITCH_GAP_SECONDS = 90.0
 WORKSPACE_RESUME_WINDOW_SECONDS = 2 * 3600.0
 
 SYSTEM_VERIFY_CONV_ID = "conv_system_verify"
+VERIFY_FILE_PREFIXES = ("oauth-check-", "mcp-local-check-")
+HISTORY_VERSION = 3
 
 WRITE_TOOLS = {"edit_text", "apply_edits", "write_text", "write_file_chunk", "create_directory", "copy_path", "move_path", "recycle_path"}
 CMD_TOOLS = {"run_command", "run_local_task"}
@@ -56,23 +58,44 @@ def extract_workspace_hint(tool_name: str, args: dict[str, Any]) -> str:
         return ""
 
     raw = candidates[0].replace("/", "\\").strip()
-    if len(raw) >= 2 and raw[1] == ":":
-        parts = [p for p in raw.split("\\") if p]
-        if len(parts) <= 1:
-            return parts[0].upper() + "\\"
-        # Keep drive + up to 2 top-level project folders as project anchor
-        depth = 3 if len(parts) >= 3 and parts[1].lower().startswith(("agent-", "users", "projects", "work", "code")) else 2
-        anchor_parts = parts[: min(len(parts), depth)]
-        # If last segment looks like a filename with extension and we have >=2 parts, drop filename
-        if len(anchor_parts) >= 2 and "." in anchor_parts[-1] and not anchor_parts[-1].startswith("."):
-            anchor_parts = anchor_parts[:-1]
-        return "\\".join(anchor_parts) if len(anchor_parts) > 1 else anchor_parts[0].upper() + "\\"
-    parts = [p for p in raw.split("\\") if p and p != "."]
+    parts = [part for part in raw.split("\\") if part and part != "."]
     if not parts:
         return ""
-    if "." in parts[0] and len(parts) == 1:
-        return ""
-    return parts[0]
+    has_drive = len(parts[0]) == 2 and parts[0][1] == ":"
+    if tool_name != "run_command" and not raw.endswith("\\") and PureWindowsPath(parts[-1]).suffix:
+        parts.pop()
+    if has_drive:
+        parts[0] = parts[0].upper()
+        if len(parts) == 1:
+            return parts[0] + "\\"
+    return "\\".join(parts[:3 if has_drive else 2])
+
+
+def _has_folder_hint(hint: str) -> bool:
+    cleaned = hint.strip().rstrip("\\/")
+    return bool(cleaned) and not (len(cleaned) == 2 and cleaned[1] == ":")
+
+
+def _workspaces_compatible(ws_a: str, ws_b: str) -> bool:
+    if not _has_folder_hint(ws_a) or not _has_folder_hint(ws_b):
+        return True
+
+    a = ws_a.strip().replace("/", "\\").rstrip("\\").casefold()
+    b = ws_b.strip().replace("/", "\\").rstrip("\\").casefold()
+    a_has_drive = a[1:3] == ":\\"
+    b_has_drive = b[1:3] == ":\\"
+    if a_has_drive and not b_has_drive:
+        a = a[3:]
+    elif b_has_drive and not a_has_drive:
+        b = b[3:]
+    return a == b or a.startswith(b + "\\") or b.startswith(a + "\\")
+
+
+def _is_synthetic_verify_call(tool_name: str, args: dict[str, Any]) -> bool:
+    return any(
+        isinstance(path, str) and PureWindowsPath(path).name.casefold().startswith(VERIFY_FILE_PREFIXES)
+        for path in (args.get("path"), args.get("source"), args.get("destination"))
+    )
 
 
 def workspace_short_label(hint: str) -> str:
@@ -215,6 +238,41 @@ def summarize_result(name: str, data: Any) -> tuple[str, str]:
     return "执行成功", json.dumps(data, ensure_ascii=False, indent=2)[:MAX_PREVIEW_CHARS]
 
 
+def _legacy_tool_args(item: dict[str, Any]) -> dict[str, Any]:
+    # V2 stored display text for tool calls. Recover the hints from the formats used above.
+    tool_name = item.get("tool")
+    title_path = (item.get("title") or "").partition("：")[2]
+    subtitle = item.get("subtitle") or ""
+    if tool_name == "run_command":
+        cwd = subtitle.removeprefix("目录：").rsplit(" · ", 1)[0]
+        return {"cwd": "" if cwd == "默认目录" else cwd}
+    if tool_name in ("search_names", "search_text"):
+        path = subtitle.removeprefix("范围：")
+        if tool_name == "search_text" and path.endswith(")"):
+            path = path.rsplit(" (", 1)[0]
+        return {"path": "" if path == "默认盘" else path, "query": title_path.strip("「」")}
+    if tool_name == "run_local_task":
+        return {"path": subtitle}
+    if tool_name in ("copy_path", "move_path"):
+        source, _, destination = title_path.partition(" → ")
+        return {"source": source, "destination": destination}
+    if tool_name in ("read_files_batch", "apply_edits"):
+        first_line = (item.get("preview") or "").partition("\n")[0]
+        if tool_name == "read_files_batch":
+            if first_line.startswith("✓ "):
+                return {"path": first_line[2:].rsplit(" (L", 1)[0]}
+            first_path = subtitle.partition(", ")[0]
+            return {"path": "" if first_path.endswith("…") else first_path}
+        if first_line.startswith("=== ") and first_line.endswith(" ==="):
+            return {"path": first_line[4:-4].rsplit(" (", 1)[0]}
+    if tool_name in (
+        "directory_tree", "list_directory", "file_info", "file_outline", "read_text", "read_file_chunk",
+        "edit_text", "write_text", "write_file_chunk", "create_directory", "recycle_path",
+    ):
+        return {"path": "" if title_path in ("全部已挂载磁盘", "电脑全部盘符") else title_path}
+    return {}
+
+
 class ActivityHub:
     def __init__(
         self,
@@ -262,11 +320,82 @@ class ActivityHub:
                         item["result_summary"] = "服务重启导致中断"
                     self._items.append(item)
                     self._by_id[item["id"]] = item
+            migrate_history = int(raw.get("version", 1)) < HISTORY_VERSION and SYSTEM_VERIFY_CONV_ID in self._conversations
+            if migrate_history:
+                self._migrate_verify_history()
             if self._routing["target_conv_id"] not in self._conversations:
                 self._routing["target_conv_id"] = None
                 self._routing["mode"] = "auto"
+            if migrate_history:
+                self.flush_to_disk()
         except (OSError, ValueError, TypeError):
             pass
+
+    def _migrate_verify_history(self) -> None:
+        verify_items = []
+        rescued_items = []
+        for item in self._items:
+            if item.get("conv_id") != SYSTEM_VERIFY_CONV_ID:
+                continue
+            display_text = f"{item.get('title', '')}\n{item.get('preview', '')}".casefold()
+            bucket = verify_items if any(prefix in display_text for prefix in VERIFY_FILE_PREFIXES) else rescued_items
+            bucket.append((float(item.get("started_at") or 0.0), item))
+        if not rescued_items:
+            return
+
+        if verify_items:
+            verify_conv = self._conversations[SYSTEM_VERIFY_CONV_ID]
+            verify_conv.update(turn_counter=0, last_call_at=0.0)
+            for started_at, item in sorted(verify_items, key=lambda call: call[0]):
+                self._restore_history_call(verify_conv, item, started_at)
+        else:
+            del self._conversations[SYSTEM_VERIFY_CONV_ID]
+
+        occupied = {item.get("conv_id") for item in self._items}
+        locked_id = self._routing["target_conv_id"] if self._routing["mode"] == "locked" else None
+        empty_convs = sorted(
+            (c for c in self._conversations.values() if c.get("kind") == "gemini" and c["id"] not in occupied),
+            key=lambda c: (c["id"] == locked_id, float(c.get("created_at", 0.0))),
+            reverse=True,
+        )
+        restored_convs = []
+        for started_at, item in sorted(rescued_items, key=lambda call: call[0]):
+            tool_name = item.get("tool") or "unknown"
+            args = _legacy_tool_args(item)
+            workspace = extract_workspace_hint(tool_name, args)
+            conv = self._select_auto_conversation(restored_convs, workspace, started_at)
+
+            # Prefer a manually opened conversation at its point in the recovered timeline.
+            empty = next((
+                c for c in empty_convs
+                if started_at >= float(c.get("created_at", 0.0)) - 60
+                and (conv is None or float(c.get("created_at", 0.0)) > float(conv.get("created_at", 0.0)))
+            ), None)
+            if empty is not None:
+                conv = empty
+                empty_convs.remove(conv)
+                conv.update(turn_counter=0, last_call_at=0.0)
+                restored_convs.append(conv)
+            elif conv is None:
+                conv = self._create_conversation(
+                    title=infer_auto_title(tool_name, args, workspace),
+                    workspace_hint=workspace,
+                    now=started_at,
+                    prune=False,
+                )
+                restored_convs.append(conv)
+
+            self._update_workspace_hint(conv, tool_name, args, workspace)
+            self._restore_history_call(conv, item, started_at)
+
+    def _restore_history_call(self, conv: dict[str, Any], item: dict[str, Any], started_at: float) -> None:
+        previous_end = float(conv.get("last_call_at") or 0.0)
+        item["conv_id"] = conv["id"]
+        item["turn_index"] = self._record_call_start(conv, started_at)
+        duration = max(0.0, float(item.get("duration_ms") or 0.0)) / 1000
+        completed_at = max(previous_end, started_at + duration)
+        conv["last_call_at"] = completed_at
+        conv["updated_at"] = max(completed_at, float(conv.get("created_at") or 0.0))
 
     def flush_to_disk(self) -> None:
         if not self.storage_path:
@@ -274,7 +403,7 @@ class ActivityHub:
         try:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
-                "version": 2,
+                "version": HISTORY_VERSION,
                 "seq": self._seq,
                 "conv_seq": self._conv_seq,
                 "routing": {
@@ -346,6 +475,7 @@ class ActivityHub:
         custom_title: bool = False,
         workspace_hint: str = "",
         now: float | None = None,
+        prune: bool = True,
     ) -> dict[str, Any]:
         ts = now if now is not None else time.time()
         self._conv_seq += 1
@@ -363,7 +493,8 @@ class ActivityHub:
             "last_call_at": 0.0,
         }
         self._conversations[cid] = conv
-        self._prune_if_needed()
+        if prune:
+            self._prune_if_needed()
         return conv
 
     def _prune_if_needed(self) -> None:
@@ -385,6 +516,55 @@ class ActivityHub:
             self._items = [it for it in self._items if it.get("conv_id") in self._conversations]
             self._by_id = {it["id"]: it for it in self._items}
 
+    @staticmethod
+    def _select_auto_conversation(
+        candidates: list[dict[str, Any]], workspace: str, now: float
+    ) -> dict[str, Any] | None:
+        if not candidates:
+            return None
+        recent = sorted(candidates, key=lambda c: c.get("updated_at", 0.0), reverse=True)
+        latest = recent[0]
+        if not latest.get("turn_counter"):
+            return latest
+
+        gap = now - float(latest.get("last_call_at") or latest.get("updated_at") or 0.0)
+        latest_workspace = latest.get("workspace_hint") or ""
+        if gap <= CONV_IDLE_SPLIT_SECONDS and (
+            gap <= WORKSPACE_SWITCH_GAP_SECONDS or _workspaces_compatible(latest_workspace, workspace)
+        ):
+            return latest
+
+        if _has_folder_hint(workspace):
+            for conv in recent:
+                hint = conv.get("workspace_hint") or ""
+                if (_has_folder_hint(hint) and _workspaces_compatible(hint, workspace)
+                        and now - float(conv.get("updated_at") or 0.0) <= WORKSPACE_RESUME_WINDOW_SECONDS):
+                    return conv
+        return None
+
+    @staticmethod
+    def _update_workspace_hint(
+        conv: dict[str, Any], tool_name: str, args: dict[str, Any], workspace: str
+    ) -> None:
+        previous = conv.get("workspace_hint") or ""
+        upgraded = _has_folder_hint(workspace) and not _has_folder_hint(previous)
+        if upgraded or (workspace and not previous):
+            conv["workspace_hint"] = workspace
+        if not conv.get("custom_title") and (
+            upgraded or not conv.get("turn_counter") or ("·" not in conv.get("title", "") and workspace)
+        ):
+            conv["title"] = infer_auto_title(tool_name, args, conv.get("workspace_hint") or workspace)
+
+    @staticmethod
+    def _record_call_start(conv: dict[str, Any], now: float) -> int:
+        turn = int(conv.get("turn_counter") or 0)
+        if turn == 0 or (now - float(conv.get("last_call_at") or 0.0)) > TURN_GAP_SECONDS:
+            turn += 1
+        conv["turn_counter"] = turn
+        conv["last_call_at"] = now
+        conv["updated_at"] = now
+        return turn
+
     def _resolve_conversation(
         self,
         *,
@@ -396,11 +576,7 @@ class ActivityHub:
     ) -> tuple[dict[str, Any], int]:
         if is_verify:
             conv = self._ensure_verify_conversation(now)
-            if now - conv.get("last_call_at", 0.0) > TURN_GAP_SECONDS or conv.get("turn_counter", 0) == 0:
-                conv["turn_counter"] = int(conv.get("turn_counter", 0)) + 1
-            conv["last_call_at"] = now
-            conv["updated_at"] = now
-            return conv, conv["turn_counter"]
+            return conv, self._record_call_start(conv, now)
 
         ws_hint = extract_workspace_hint(tool_name, args)
 
@@ -430,67 +606,14 @@ class ActivityHub:
         else:
             # 4. Smart Auto Clustering
             gemini_convs = [c for c in self._conversations.values() if c.get("kind") == "gemini"]
-            gemini_convs.sort(key=lambda c: c.get("updated_at", 0.0), reverse=True)
-            latest = gemini_convs[0] if gemini_convs else None
-
-            if latest is None:
+            conv = self._select_auto_conversation(gemini_convs, ws_hint, now)
+            if conv is None:
                 auto_title = infer_auto_title(tool_name, args, ws_hint)
                 conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
-            elif latest.get("turn_counter", 0) == 0:
-                # Fresh empty conversation created manually by user
-                conv = latest
-            else:
-                gap = now - float(latest.get("last_call_at", 0.0) or latest.get("updated_at", 0.0))
-                latest_ws = (latest.get("workspace_hint") or "").casefold()
-                curr_ws = ws_hint.casefold()
 
-                if gap <= TURN_GAP_SECONDS:
-                    # Same active thinking loop -> keep in latest conversation
-                    conv = latest
-                elif gap > CONV_IDLE_SPLIT_SECONDS:
-                    # Idle > 25m -> check if an existing recent conversation (<2h) matches this workspace, else new
-                    matched = None
-                    if curr_ws:
-                        for cand in gemini_convs:
-                            if (cand.get("workspace_hint") or "").casefold() == curr_ws and (now - cand.get("updated_at", 0.0)) <= WORKSPACE_RESUME_WINDOW_SECONDS:
-                                matched = cand
-                                break
-                    if matched:
-                        conv = matched
-                    else:
-                        auto_title = infer_auto_title(tool_name, args, ws_hint)
-                        conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
-                else:
-                    # Between 45s and 25m: check if user switched to a completely different workspace root
-                    if curr_ws and latest_ws and curr_ws != latest_ws and not curr_ws.startswith(latest_ws) and not latest_ws.startswith(curr_ws) and gap > WORKSPACE_SWITCH_GAP_SECONDS:
-                        matched = None
-                        for cand in gemini_convs:
-                            cand_ws = (cand.get("workspace_hint") or "").casefold()
-                            if cand_ws and (curr_ws == cand_ws or curr_ws.startswith(cand_ws) or cand_ws.startswith(curr_ws)) and (now - cand.get("updated_at", 0.0)) <= WORKSPACE_RESUME_WINDOW_SECONDS:
-                                matched = cand
-                                break
-                        if matched:
-                            conv = matched
-                        else:
-                            auto_title = infer_auto_title(tool_name, args, ws_hint)
-                            conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
-                    else:
-                        conv = latest
-
-        # Update workspace hint & smart auto-title if still generic
-        if ws_hint and not conv.get("workspace_hint"):
-            conv["workspace_hint"] = ws_hint
-        if not conv.get("custom_title"):
-            if conv.get("turn_counter", 0) == 0 or ("·" not in conv.get("title", "") and ws_hint):
-                conv["title"] = infer_auto_title(tool_name, args, conv.get("workspace_hint") or ws_hint)
-
-        last_at = float(conv.get("last_call_at", 0.0) or 0.0)
-        if conv.get("turn_counter", 0) == 0 or (now - last_at) > TURN_GAP_SECONDS:
-            conv["turn_counter"] = int(conv.get("turn_counter", 0)) + 1
-        conv["last_call_at"] = now
-        conv["updated_at"] = now
+        self._update_workspace_hint(conv, tool_name, args, ws_hint)
         self._routing["target_conv_id"] = conv["id"]
-        return conv, int(conv["turn_counter"])
+        return conv, self._record_call_start(conv, now)
 
     def start_call(
         self,
@@ -726,20 +849,18 @@ class ActivityMonitorMiddleware(Middleware):
         raw_args = getattr(msg, "arguments", None)
         args = raw_args if isinstance(raw_args, dict) else {}
 
-        is_verify = False
+        is_verify = _is_synthetic_verify_call(tool_name, args)
         session_hdr = ""
         try:
-            token = get_access_token()
-            client_id = getattr(token, "client_id", None) if token else None
-            if client_id == "loopback-test":
-                is_verify = True
-            elif self.hub.gemini_client_id and client_id and client_id != self.hub.gemini_client_id:
+            if getattr(get_access_token(), "client_id", None) == "loopback-test":
                 is_verify = True
         except Exception:
             pass
 
         try:
-            headers = get_http_headers() or {}
+            headers = {name.casefold(): value for name, value in (get_http_headers() or {}).items()}
+            if headers.get("x-mcp-system-verify", "").strip().casefold() in ("1", "true"):
+                is_verify = True
             session_hdr = (
                 headers.get("mcp-session-id")
                 or headers.get("x-conversation-id")
@@ -1053,7 +1174,7 @@ class HudView {
             <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
               <button data-act="new-conv" title="切分一个新对话（在 Gemini 新开聊天时点一下）">➕ 新对话</button>
               <button id="lockModeBtn" data-act="toggle-lock" title="把后续所有 Gemini 工具调用固定归入当前选中对话">🎯 自动分流</button>
-              <button id="toggleVerifyBtn" class="ghost" data-act="toggle-verify" title="显示或隐藏系统连接自检记录">🧪</button>
+              <button id="toggleVerifyBtn" class="ghost" data-act="toggle-verify" title="显示或隐藏系统连接自检记录" style="display:none">🧪</button>
               ${this.isPip ? '' : '<button data-act="open-pip" class="primary" title="弹出置顶悬浮小窗（支持完整按对话分类操作）">📌 置顶悬浮窗</button>'}
             </div>
           </div>
@@ -1263,6 +1384,9 @@ class HudView {
     }
     const vBtn = this.doc.getElementById('toggleVerifyBtn');
     if (vBtn) {
+      const verifyCount = store.conversations.find(c => c.id === 'conv_system_verify')?.stats?.total || 0;
+      vBtn.textContent = verifyCount > 0 ? `🧪 自检 ${verifyCount}` : '🧪';
+      vBtn.style.display = verifyCount === 0 && store.routing.hide_verify ? 'none' : '';
       vBtn.style.opacity = store.routing.hide_verify ? '0.45' : '1';
       vBtn.title = store.routing.hide_verify ? '当前已隐藏系统自检（点击显示）' : '正在显示系统自检（点击隐藏）';
     }
@@ -1767,12 +1891,14 @@ async def _handle_monitor_http(hub: ActivityHub, reader: asyncio.StreamReader, w
             return
 
         if method == "GET" and path == "/events":
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
-                b"Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
-            )
-            await writer.drain()
             async with hub.subscribe() as queue:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+                    b"Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+                )
+                snapshot = f"data: {json.dumps({'type': 'state', 'state': hub.full_state()}, ensure_ascii=False)}\n\n"
+                writer.write(snapshot.encode("utf-8"))
+                await writer.drain()
                 while True:
                     try:
                         chunk = await asyncio.wait_for(queue.get(), timeout=15)

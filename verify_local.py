@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -8,11 +9,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx2
 from fastmcp.exceptions import ToolError
 
-from activity_monitor import ActivityHub
+from activity_monitor import SYSTEM_VERIFY_CONV_ID, ActivityHub, ActivityMonitorMiddleware
 from drive_files import ScopedFiles, list_mounted_drives
 from server import BASE, ScopeConfig
 
@@ -83,7 +86,107 @@ def verify_all_drives_policy():
     print(f"All-drives policy passed ({sorted(drive_names)}; protected paths & ancestors strictly blocked).")
 
 
+async def verify_monitor_classification():
+    hub = ActivityHub(gemini_client_id="gemini-client")
+    middleware = ActivityMonitorMiddleware(hub)
+    upstream_id = "identity-backend-client"
+    registered_id = "01234567-89ab-4def-8123-0123456789ab"
+    cases = (
+        ("run_command", {"cwd": "E:\\"}, upstream_id, {}, False),
+        ("read_text", {"path": r"E:\Projects\Reports\report.md"}, registered_id, {"x-mcp-system-verify": "false"}, False),
+        ("read_text", {"path": r"E:\Projects\Reports\oauth-check-folder\report.md"}, upstream_id, {}, False),
+        ("list_directory", {}, "loopback-test", {}, True),
+        ("run_command", {}, upstream_id, {"X-MCP-System-Verify": "1"}, True),
+        ("run_command", {}, registered_id, {"X-McP-System-Verify": "TrUe"}, True),
+        ("read_text", {"path": r"E:\Projects\oauth-check-example.py"}, upstream_id, {}, True),
+        ("copy_path", {"source": "pilot/mcp-local-check-example.py", "destination": "pilot/file.py"}, upstream_id, {}, True),
+        ("move_path", {"source": "pilot/file.py", "destination": r"pilot\oauth-check-example.py"}, upstream_id, {}, True),
+    )
+    result = SimpleNamespace(is_error=False, structured_content={})
+
+    async def call_next(context):
+        return result
+
+    for tool, args, client_id, headers, expected_verify in cases:
+        context = SimpleNamespace(message=SimpleNamespace(name=tool, arguments=args))
+        with patch("activity_monitor.get_access_token", return_value=SimpleNamespace(client_id=client_id)), \
+                patch("activity_monitor.get_http_headers", return_value=headers):
+            assert await middleware.on_call_tool(context, call_next) is result
+        recorded = hub.full_state()["items"][-1]
+        assert (recorded["conv_id"] == SYSTEM_VERIFY_CONV_ID) == expected_verify, recorded
+
+    gemini, = [c for c in hub.full_state()["conversations"] if c["kind"] == "gemini"]
+    assert gemini["stats"]["total"] == 3
+    assert gemini["workspace_hint"] == r"E:\Projects\Reports"
+    assert gemini["title"].startswith("Reports · "), gemini
+
+
+def verify_legacy_activity_history(store_file: Path, *, use_locked: bool):
+    hub = ActivityHub()
+    epoch = 1_700_000_000
+    locked = None
+    if use_locked:
+        with patch("activity_monitor.time.time", return_value=epoch + 150):
+            locked = hub.action_new_conversation("Gemini 对话 #1", lock=True)
+
+    project = "课程-化学工程与技术学科前沿讲座"
+    relative = f"研1上学期/{project}"
+    absolute = f"E:\\研1上学期\\{project}\\report.md"
+    calls = [
+        (0, "list_directory", {"path": r"F:\财务"}),
+        (120, "search_text", {"path": relative, "query": "技术", "file_glob": "*.md"}),
+        (240, "run_command", {"cwd": "E:\\", "command": 'python -c "print(1)"'}),
+        (360, "read_text", {"path": absolute}),
+    ]
+    if not use_locked:
+        calls.append((480, "read_text", {"path": r"E:\Projects\oauth-check-xxx.py"}))
+    ids = []
+    for offset, tool, args in calls:
+        with patch("activity_monitor.time.time", side_effect=[epoch + offset, epoch + offset + 1]):
+            call_id = hub.start_call(tool, args, is_verify=True)
+            hub.finish_call(call_id, data={})
+        ids.append(call_id)
+
+    hub.storage_path = store_file
+    hub.flush_to_disk()
+    old_state = json.loads(store_file.read_text(encoding="utf-8"))
+    old_state["version"] = 2
+    old_state["items"].reverse()
+    store_file.write_text(json.dumps(old_state, ensure_ascii=False), encoding="utf-8")
+
+    state = ActivityHub(storage_path=store_file).full_state()
+    conversations = {c["id"]: c for c in state["conversations"]}
+    items = {item["id"]: item for item in state["items"]}
+    assert set(items) == set(ids)
+    assert len([c for c in conversations.values() if c["kind"] == "gemini"]) == 2, state
+    finance = conversations[items[ids[0]]["conv_id"]]
+    course = conversations[items[ids[1]]["conv_id"]]
+    assert finance["workspace_hint"] == r"F:\财务" and finance["title"].startswith("财务 · "), finance
+    assert finance["created_at"] == epoch and finance["stats"]["total"] == 1
+    assert course["workspace_hint"] == relative.replace("/", "\\") and course["stats"]["total"] == 3, course
+    assert {items[item_id]["conv_id"] for item_id in ids[1:4]} == {course["id"]}
+    assert [items[item_id]["turn_index"] for item_id in ids[1:4]] == [1, 2, 3]
+    assert course["turn_counter"] == 3 and course["last_call_at"] == course["updated_at"] == epoch + 361
+    if locked:
+        assert course["id"] == locked["id"] and course["title"] == locked["title"]
+        assert course["created_at"] == locked["created_at"]
+        assert state["routing"]["mode"] == "locked" and state["routing"]["target_conv_id"] == locked["id"]
+        assert SYSTEM_VERIFY_CONV_ID not in conversations
+    else:
+        assert course["title"].startswith(f"{project} · ") and course["created_at"] == epoch + 120
+        genuine, = [item for item in items.values() if item["conv_id"] == SYSTEM_VERIFY_CONV_ID]
+        assert genuine["id"] == ids[-1] and genuine["title"].endswith("oauth-check-xxx.py")
+        verify_conv = conversations[SYSTEM_VERIFY_CONV_ID]
+        assert genuine["turn_index"] == verify_conv["turn_counter"] == verify_conv["stats"]["total"] == 1
+        assert verify_conv["last_call_at"] == verify_conv["updated_at"] == epoch + 481
+    persisted = json.loads(store_file.read_text(encoding="utf-8"))
+    assert persisted["version"] == 3
+    assert ActivityHub(storage_path=store_file).full_state() == state
+
+
 def verify_conversation_engine():
+    asyncio.run(verify_monitor_classification())
+    print("Middleware classification passed for upstream and registered clients, verification headers, and synthetic filenames.")
     with tempfile.TemporaryDirectory(dir=BASE) as tmp:
         store_file = Path(tmp) / "activity-history.json"
         hub = ActivityHub(storage_path=store_file, gemini_client_id="gemini-client")
@@ -117,6 +220,9 @@ def verify_conversation_engine():
         assert merged["title"] == "对话一：前端修复" and merged["pinned"] is True and merged["stats"]["total"] == 2
         assert reloaded.action_delete_conversation(id_a)
         print("Conversation classification, turn summaries, merge/rename/pin/delete, and disk persistence passed.")
+        verify_legacy_activity_history(store_file, use_locked=False)
+        verify_legacy_activity_history(store_file, use_locked=True)
+        print("V2 history migration passed for workspace grouping, turn counts, locked conversation recovery, and v3 persistence.")
 
 
 def main():
@@ -257,10 +363,23 @@ def main():
             assert "Gemini MCP 实时工作台" in hud_html and "openPipWindow" in hud_html
             hud_state = client.get("http://127.0.0.1:17663/api/state").raise_for_status().json()
             assert len(hud_state["items"]) >= 10
-            assert any(c["id"] == "conv_system_verify" for c in hud_state["conversations"])
+            assert any(c["id"] == SYSTEM_VERIFY_CONV_ID for c in hud_state["conversations"])
+
+            def read_event_state():
+                with client.stream("GET", "http://127.0.0.1:17663/events", timeout=5) as stream:
+                    first_line = next(stream.raise_for_status().iter_lines())
+                    assert first_line.startswith("data: "), first_line
+                    event = json.loads(first_line[6:])
+                    assert event["type"] == "state"
+                    return event["state"]
+
+            assert read_event_state() == hud_state
             created = client.post("http://127.0.0.1:17663/api/conversations/new", json={"title": "测试新对话", "lock": True}).raise_for_status().json()
             assert created["ok"] and created["conversation"]["title"] == "测试新对话"
             cid = created["conversation"]["id"]
+            reconnected = read_event_state()
+            assert reconnected["routing"]["target_conv_id"] == cid
+            assert any(c["id"] == cid for c in reconnected["conversations"])
             assert client.post("http://127.0.0.1:17663/api/conversations/rename", json={"conv_id": cid, "title": "改名后对话"}).raise_for_status().json()["ok"]
             assert client.post("http://127.0.0.1:17663/api/conversations/delete", json={"conv_id": cid}).raise_for_status().json()["ok"]
 
