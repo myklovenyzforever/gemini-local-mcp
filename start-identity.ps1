@@ -1,25 +1,27 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts\settings.ps1')
 $config = Get-ProjectConfig $PSScriptRoot
 $publicOrigin = Get-PublicOrigin $config
 
-function Find-BundledExecutable([string]$Pattern, [string]$RelativePath) {
-    $installations = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'bin') -Directory -Filter $Pattern -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending
-    foreach ($installation in $installations) {
-        $exe = Join-Path $installation.FullName $RelativePath
-        if (Test-Path -LiteralPath $exe -PathType Leaf) {
-            return Get-Item -LiteralPath $exe
-        }
-    }
-}
-
-$keycloak = Find-BundledExecutable 'keycloak*' 'bin\kc.bat'
+$keycloak = Find-BundledExecutable $PSScriptRoot 'keycloak*' 'bin\kc.bat'
 if (-not $keycloak) {
     throw 'Keycloak was not found. Extract a Keycloak distribution under bin\keycloak*.'
 }
 
-$bundledJava = Find-BundledExecutable 'jdk*' 'bin\java.exe'
+$realmSource = Join-Path $PSScriptRoot '.private\gemini-realm.json'
+if (Test-Path -LiteralPath $realmSource -PathType Leaf) {
+    $keycloakRoot = $keycloak.Directory.Parent.FullName
+    $importDirectory = Join-Path $keycloakRoot 'data\import'
+    $realmTarget = Join-Path $importDirectory 'gemini-realm.json'
+    $sourceItem = Get-Item -LiteralPath $realmSource
+    $targetItem = Get-Item -LiteralPath $realmTarget -ErrorAction SilentlyContinue
+    if (-not $targetItem -or $sourceItem.LastWriteTimeUtc -gt $targetItem.LastWriteTimeUtc) {
+        New-Item -ItemType Directory -Path $importDirectory -Force | Out-Null
+        Copy-Item -LiteralPath $realmSource -Destination $realmTarget -Force
+    }
+}
+
+$bundledJava = Find-BundledExecutable $PSScriptRoot 'jdk*' 'bin\java.exe'
 $javaHome = if ($bundledJava) {
     $bundledJava.Directory.Parent.FullName
 } elseif ($env:JAVA_HOME -and (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME 'bin\java.exe') -PathType Leaf)) {

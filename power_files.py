@@ -28,26 +28,30 @@ DEV_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
 ARCHIVE_LIMIT = 512 * 1024 * 1024
 ARCHIVE_ENTRIES = 10_000
 DIFF_LIMIT = 32 * 1024
+SQLITE_COUNT_LIMIT = 16 * 1024 * 1024
 
 
-def _walk_tree(files: ScopedFiles, root: Path, ignored: frozenset[str], *, skip: Path | None = None):
+def _walk_tree(files: ScopedFiles, root: Path, ignored: frozenset[str], *, skip: Path | None = None, ordered: bool = True):
     pending = [root]
     while pending:
         directory = pending.pop()
         files.checked_directory(directory)
-        for child in sorted(directory.iterdir(), key=lambda entry: entry.name.casefold()):
-            if child == skip or files._is_excluded(child):
-                continue
-            info = child.lstat()
-            if info.st_file_attributes & REPARSE:
-                continue
-            if stat.S_ISDIR(info.st_mode):
-                if child.name.casefold() not in ignored:
-                    pending.append(child)
-                    yield child, True
-            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                files.checked_info(child)
-                yield child, False
+        with os.scandir(directory) as entries:
+            children = sorted(entries, key=lambda entry: entry.name.casefold()) if ordered else entries
+            for entry in children:
+                child = Path(entry.path)
+                if child == skip or files._is_excluded(child):
+                    continue
+                info = child.lstat()
+                if info.st_file_attributes & REPARSE:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    if child.name.casefold() not in ignored:
+                        pending.append(child)
+                        yield child, True
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    files.checked_info(child)
+                    yield child, False
 
 
 def _digest(path: Path) -> str:
@@ -55,7 +59,7 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def compare_files(files: ScopedFiles, left_path: str, right_path: str, context_lines: int) -> dict:
+def compare_files(files: ScopedFiles, left_path: str, right_path: str, context_lines: int, max_files: int = 5000) -> dict:
     if not 0 <= context_lines <= 100:
         raise ToolError("context_lines must be between 0 and 100.")
     left = files.resolve(left_path, allow_root=True)
@@ -64,14 +68,22 @@ def compare_files(files: ScopedFiles, left_path: str, right_path: str, context_l
     if left_dir != right_dir:
         raise ToolError("Choose two files or two directories.")
     if left_dir:
-        def tree(root):
-            return {
-                child.relative_to(root).as_posix().casefold(): child
-                for child, is_directory in _walk_tree(files, root, DEV_DIRS)
-                if not is_directory
-            }
+        if max_files < 1:
+            raise ToolError("max_files must be positive.")
 
-        ltree, rtree = tree(left), tree(right)
+        def tree(root: Path) -> tuple[dict[str, Path], bool]:
+            paths: dict[str, Path] = {}
+            with closing(_walk_tree(files, root, DEV_DIRS, ordered=False)) as walker:
+                for child, is_directory in walker:
+                    if is_directory:
+                        continue
+                    if len(paths) == max_files:
+                        return paths, True
+                    paths[child.relative_to(root).as_posix().casefold()] = child
+            return paths, False
+
+        ltree, left_truncated = tree(left)
+        rtree, right_truncated = tree(right)
         shared = ltree.keys() & rtree.keys()
         modified = [
             ltree[key].relative_to(left).as_posix() for key in sorted(shared)
@@ -79,9 +91,10 @@ def compare_files(files: ScopedFiles, left_path: str, right_path: str, context_l
         ]
         return {
             "kind": "directory",
-            "only_in_left": [ltree[key].relative_to(left).as_posix() for key in sorted(ltree.keys() - rtree.keys())],
-            "only_in_right": [rtree[key].relative_to(right).as_posix() for key in sorted(rtree.keys() - ltree.keys())],
+            "only_in_left": [] if right_truncated else [ltree[key].relative_to(left).as_posix() for key in sorted(ltree.keys() - rtree.keys())],
+            "only_in_right": [] if left_truncated else [rtree[key].relative_to(right).as_posix() for key in sorted(rtree.keys() - ltree.keys())],
             "modified": modified, "identical_count": len(shared) - len(modified),
+            "truncated": left_truncated or right_truncated,
         }
 
     sizes = (left.stat().st_size, right.stat().st_size)
@@ -452,7 +465,7 @@ def _sqlite_authorizer(action: int, first: str | None, second: str | None, *_ign
     return sqlite3.SQLITE_DENY
 
 
-def _sqlite_schema(connection: sqlite3.Connection) -> list[dict]:
+def _sqlite_schema(connection: sqlite3.Connection, *, count_rows: bool) -> list[dict]:
     objects = connection.execute("SELECT name, type FROM sqlite_schema WHERE type IN ('table','view') ORDER BY name")
     result = []
     for name, kind in objects:
@@ -462,9 +475,12 @@ def _sqlite_schema(connection: sqlite3.Connection) -> list[dict]:
                 dict(zip(("cid", "name", "type", "notnull", "default", "primary_key", "hidden"), column))
                 for column in connection.execute(f"PRAGMA table_xinfo({identifier})")
             ]
-            count = connection.execute(f"SELECT COUNT(*) FROM main.{identifier}").fetchone()[0]
         except sqlite3.Error:
-            columns, count = [], None
+            columns = []
+        count = None
+        if count_rows and kind == "table":
+            with suppress(sqlite3.Error):
+                count = connection.execute(f"SELECT COUNT(*) FROM main.{identifier}").fetchone()[0]
         result.append({"name": name, "type": kind, "columns": columns, "row_count": count})
     return result
 
@@ -494,7 +510,13 @@ def query_sqlite(files: ScopedFiles, db_path: str, sql: str | None, params: list
             deadline = time.monotonic() + 5
             connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 2000)
             if sql is None or not sql.strip():
-                return {"db_path": files.display_path(database), "tables": _sqlite_schema(connection)}
+                size = database.stat().st_size
+                with suppress(FileNotFoundError):
+                    size += companions[0].stat().st_size  # WAL can hold most of the data.
+                return {
+                    "db_path": files.display_path(database),
+                    "tables": _sqlite_schema(connection, count_rows=size <= SQLITE_COUNT_LIMIT),
+                }
 
             cursor = connection.execute(sql, params or ())
             if cursor.description is None:

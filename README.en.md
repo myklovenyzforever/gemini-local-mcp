@@ -3,14 +3,14 @@
 [![Release](https://img.shields.io/github/v/release/myklovenyzforever/gemini-local-mcp?label=Release)](https://github.com/myklovenyzforever/gemini-local-mcp/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6)](./README.en.md#supported-systems--clients)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](./requirements.txt)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-36%20(23%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-38%20(23%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](./LICENSE)
 
-[中文说明](./README.md) | [English README](./README.en.md) | [Changelog](./CHANGELOG.md) | [36-Tool Cheatsheet](./gemini-skill/TOOLS-CHEATSHEET.md)
+[中文说明](./README.md) | [English README](./README.en.md) | [Changelog](./CHANGELOG.md) | [38-Tool Cheatsheet](./gemini-skill/TOOLS-CHEATSHEET.md)
 
 > **Disclaimer**: This is an independent, unofficial open-source project built on Google's publicly documented **Gemini Connected Apps Model Context Protocol (MCP)** and **OAuth 2.1** specifications. It is not affiliated with or endorsed by Google.
 
-Bring a full-stack **Antigravity / Cursor-class local Windows agent workflow** to **Google Gemini Desktop (`Gemini.exe`), Gemini Web, and Gemini Mobile** — keeping your source code, Office/PDF documents, local & embedded figure vision, dual-monitor screenshots, clipboard, background jobs, and terminal execution strictly on your own Windows PC, paired with a **real-time Always-on-Top Picture-in-Picture (PiP) Execution HUD** organized by conversation and turn.
+Bring a full-stack **Antigravity / Cursor-class local Windows agent workflow** to **Google Gemini Desktop (`Gemini.exe`), Gemini Web, and Gemini Mobile** — keeping your source code, native Word/Excel generation & Office/PDF reading, local & subfigure-cropped figure vision, dual-monitor screenshots, clipboard, SSRF-safe downloads, background jobs, and terminal execution strictly on your own Windows PC, paired with a **real-time Always-on-Top Picture-in-Picture (PiP) Execution HUD** and a **native Windows System Tray Resident Assistant (`tray_host.py`)**.
 
 ---
 
@@ -57,16 +57,16 @@ Bring a full-stack **Antigravity / Cursor-class local Windows agent workflow** t
 
 ---
 
-## 36 Full-Stack Local Tools Overview
+## 38 Full-Stack Local Tools Overview
 
 | Category | Count | Tools |
 | :--- | :---: | :--- |
 | **Code, File & Git Exploration (`readOnlyHint: true`)** | 11 | `list_directory`, `directory_tree`, `search_names`, `search_text`, `file_info`, `file_outline`, `read_text`, `read_files_batch`, `read_file_chunk`, `compare_files`, `git_status_diff` |
-| **Native Office/PDF & SQLite (`readOnlyHint: true`)** | 2 | `read_document` (`.docx`, `.xlsx`, `.csv`, `.tsv`, `.pptx`, `.pdf`), `query_sqlite` (strictly read-only URI + SQLite authorizer) |
-| **Multimodal Vision, Screen & Clipboard** | 4 | `view_image` (local images + embedded `.docx/.pptx/.zip` media), `capture_screen` (multi-monitor or window title), `read_clipboard` (text, files, or `Win+Shift+S` image), `write_clipboard` |
-| **Surgical Editing & Safe Archives** | 10 | `edit_text`, `apply_edits` (atomic up to 15 files with rollback), `write_text`, `write_file_chunk`, `create_directory`, `copy_path`, `move_path`, `recycle_path`, `inspect_archive`, `manage_archive` |
+| **Native Office/PDF Read-Write & SQLite** | 3 | `read_document` (`.docx`, `.xlsx`, `.csv`, `.tsv`, `.pptx`, `.pdf`), `write_document` (zero-extra-dep `.docx` with tables/images & `.xlsx` with formulas/freeze/filter), `query_sqlite` (strictly read-only URI + SQLite authorizer) |
+| **Multimodal Vision, Screen & Clipboard** | 4 | `view_image` (local images + embedded `.docx/.pptx/.zip` media + `crop_box` subfigure zoom), `capture_screen` (multi-monitor or window title), `read_clipboard` (text, files, or `Win+Shift+S` image), `write_clipboard` |
+| **Surgical Editing & Safe Archives** | 10 | `edit_text`, `apply_edits` (atomic up to 15 files with disk-full-safe rollback), `write_text`, `write_file_chunk`, `create_directory`, `copy_path`, `move_path`, `recycle_path`, `inspect_archive`, `manage_archive` |
 | **Terminal, Background Jobs & System Diagnostics** | 6 | `run_local_task`, `run_command`, `background_job_control`, `background_job_status`, `system_diagnostics`, `inspect_processes_ports` |
-| **Safe Web Fetch & Persistent Memory** | 3 | `http_fetch` (system-proxy aware, per-hop IP-pinned SSRF protection), `memory_read`, `memory_write` |
+| **Safe Web Fetch, Streaming Download & Memory** | 4 | `http_fetch`, `http_download` (system-proxy aware, per-hop IP-pinned SSRF protection up to 200 MiB + SHA-256), `memory_read`, `memory_write` |
 
 ---
 
@@ -79,21 +79,25 @@ cd gemini-local-mcp
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 
-# Initialize config.json and safe starter file-scope.json (./pilot)
-.\scripts\init-config.ps1 -PublicUrl "https://mcp.yourdomain.com"
+# Initialize config.json, safe starter file-scope.json (./pilot), and turnkey Keycloak realm/secret files
+.\scripts\init-config.ps1 -PublicUrl "https://mcp.yourdomain.com" -BootstrapIdentity
 
-# Run full offline unit & integration verification (all 36 tools + security + HUD)
+# Run full offline unit & integration verification (all 38 tools + security + HUD)
 .\.venv\Scripts\python.exe .\verify_local.py
 ```
 
 Manage the local stack (compatible with Windows PowerShell 5.1 and PowerShell 7):
 
 ```powershell
-.\manage.ps1 start           # Start Keycloak, MCP server, and Cloudflare Tunnel in background
-.\manage.ps1 status          # Check PIDs, ports, tunnel connections, and HUD status
-.\manage.ps1 monitor         # Open the Live HUD window (click Pin PiP for Always-on-Top)
-.\manage.ps1 restart mcp     # Hot-reload MCP server without dropping the tunnel
-.\manage.ps1 stop            # Gracefully stop all services
+.\manage.ps1 start               # Start Keycloak, MCP server, Cloudflare Tunnel, and System Tray assistant
+.\manage.ps1 tray                # Launch the native Windows System Tray icon standalone
+.\manage.ps1 doctor              # Run end-to-end configuration, binary, port, and public health diagnostics
+.\manage.ps1 status              # Check PIDs, ports, tunnel connections, HUD, and tray status
+.\manage.ps1 monitor             # Open the Live HUD window (click Pin PiP for Always-on-Top)
+.\manage.ps1 logs -Tail 80       # Inspect aggregated service logs (-Follow supported)
+.\manage.ps1 restart mcp         # Hot-reload MCP server without dropping the tunnel
+.\manage.ps1 autostart install   # Register Windows logon auto-start task (status / install / uninstall)
+.\manage.ps1 stop                # Gracefully stop all services and tray
 ```
 
 > **Tip**: Whenever server tools are added or updated, visit [Gemini Developer Mode](https://gemini.google.com/devmode) → **Tool schemas** → click **Sync schema**, and drag the unpacked [`gemini-skill`](./gemini-skill) folder directly into Gemini's **Skills** UI (do not zip it). See the [Chinese README](./README.md) for detailed Cloudflare Tunnel ingress rules, `.private/` credential setup, and Windows logon auto-start registration.

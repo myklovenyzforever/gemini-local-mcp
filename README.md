@@ -3,14 +3,14 @@
 [![Release](https://img.shields.io/github/v/release/myklovenyzforever/gemini-local-mcp?label=Release)](https://github.com/myklovenyzforever/gemini-local-mcp/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6)](./README.md#支持的系统与客户端)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](./requirements.txt)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-36%20(23%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-38%20(23%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](./LICENSE)
 
-[中文说明](./README.md) | [English README](./README.en.md) | [更新日志 (CHANGELOG)](./CHANGELOG.md) | [36 项工具速查表](./gemini-skill/TOOLS-CHEATSHEET.md)
+[中文说明](./README.md) | [English README](./README.en.md) | [更新日志 (CHANGELOG)](./CHANGELOG.md) | [38 项工具速查表](./gemini-skill/TOOLS-CHEATSHEET.md)
 
 > **非官方开源项目声明（Disclaimer）**：本项目为社区独立开源工具，基于 Google 官方公开的 **Gemini Connected Apps Model Context Protocol (MCP)** 与 **OAuth 2.1** 标准构建，与 Google 官方无隶属或背书关系。
 
-让 **Google Gemini 桌面端（`Gemini.exe`）/ 网页版 / 手机 App** 拥有媲美 **Antigravity / Cursor** 的全栈本地 Windows 工程与科研办公体验——**代码读写、Word/Excel/PPT/PDF 原生解析、本地图片与论文内嵌插图视觉核查、双屏截屏、剪贴板截图读取、后台长耗时任务、Git/SQLite/压缩包管理**全部留在你自己的 Windows 电脑本地完成，并配备**支持一键置顶画中画（PiP）与多对话归类的本地实时中文执行工作台**。
+让 **Google Gemini 桌面端（`Gemini.exe`）/ 网页版 / 手机 App** 拥有媲美 **Antigravity / Cursor** 的全栈本地 Windows 工程与科研办公体验——**代码读写、Word/Excel 原生生成与 PDF/PPT 解析、本地图片与论文子图局部裁剪视觉核查、双屏截屏、剪贴板截图读取、公开文件流式下载、后台长耗时任务、Git/SQLite/压缩包管理**全部留在你自己的 Windows 电脑本地完成，并配备**支持一键置顶画中画（PiP）、多对话归类、后台流式控制台与 Windows 右下角系统托盘管家的本地实时中文执行工作台**。
 
 ---
 
@@ -19,7 +19,7 @@
 - [支持的系统与客户端](#支持的系统与客户端)
 - [环境与依赖说明（必选与可选）](#环境与依赖说明必选与可选)
 - [架构概览](#架构概览)
-- [36 项内置工具一览](#36-项内置工具一览)
+- [38 项内置工具一览](#38-项内置工具一览)
 - [快速开始](#快速开始)
 - [本地自检与端到端验证](#本地自检与端到端验证)
 - [常见问题与安全提示](#常见问题与安全提示)
@@ -29,11 +29,12 @@
 ## 核心特性
 
 - **100% 官方标准合规接入**：基于 FastMCP（Streamable HTTP）+ 本机单用户 Keycloak（OAuth 2.1 + PKCE）+ Cloudflare Tunnel HTTPS 转发，同时兼容动态客户端注册（DCR）、`client_secret_basic` 与 Google Account Linking 表单鉴权，零抓包、零逆向、零封号风险。
-- **36 项全栈 Windows 原生工具（其中 23 项为免打扰只读工具）**：覆盖代码探索、跨文件原子修改、Office 四件套与 PDF 直读、多模态看图与截屏、剪贴板交互、免弹窗 Git 与 SQLite、Windows 作业级后台任务、端口排查、防 SSRF 网页抓取及跨对话持久记忆。
-- **产品级本地实时工作台 & 置顶悬浮窗（`127.0.0.1:17662`）**：
+- **38 项全栈 Windows 原生工具（其中 23 项为免打扰只读工具）**：覆盖代码探索、跨文件原子修改、Word/Excel 原生读写与 PPT/PDF 直读、支持原图局部裁剪的多模态看图与双屏截屏、剪贴板交互、免弹窗 Git 与 SQLite、Windows 作业级后台任务、端口排查、防 SSRF 网页抓取与流式文件下载及跨对话持久记忆。
+- **产品级本地实时工作台、置顶悬浮窗 & Windows 系统托盘管家（`127.0.0.1:17662`）**：
   - 彻底解决 Gemini Desktop 多步调用工具期间“黑盒转圈看不见进度”的痛点；
-  - 物理绑定 `127.0.0.1` 本地回环，绝不通过公网隧道暴露；
-  - 支持 Edge / Chrome **Document Picture-in-Picture 一键置顶悬浮小窗**，主窗口与悬浮窗功能 100% 对等，SSE 断线重连自动同步全量状态；
+  - 物理绑定 `127.0.0.1` 本地回环并内置 `Origin`/`Host`/`X-HUD-Token` 防跨站请求保护，绝不通过公网隧道暴露；
+  - 支持 Edge / Chrome **Document Picture-in-Picture 一键置顶悬浮小窗**，主窗口与悬浮窗视图双向同步，内置**后台长任务实时流式日志与一键终止面板**、文件路径快捷定位/打开按钮及可选完成提示音；
+  - 配备原生零依赖 **Windows 系统托盘常驻助手（`tray_host.py`）**，支持绿/黄/红动态状态图标、右键中文快捷运维菜单与后台任务完成/报错桌面气泡通知；
   - 支持**按对话自动/手动归类**（自动隔离系统自检、按项目目录与时间自动分流、`➕ 新对话`、`🔒 锁定当前对话`、重命名、置顶、合并对话、单轮迁移、一键复制 Markdown 摘要）。
 - **纵深防御本地安全模型**：
   - 支持最小单目录沙箱（默认 `./pilot`）、多目录白名单，或动态全盘模式（`all_drives` + 系统/密钥目录黑名单）；
@@ -73,10 +74,10 @@
 | :--- | :--- | :--- | :--- |
 | `fastmcp` | `==4.2.5` | 必选 | MCP Streamable HTTP 协议服务端、工具调度与 OAuth 代理核心框架。 |
 | `cryptography` | `>=44.0.0` | 必选 | 对 `.private/oauth-state` 中的本地客户端凭据与令牌状态进行 Fernet 对称加密。 |
-| `httpx2` | `>=2.16.0` | 必选 | 支撑 `http_fetch` 安全网页抓取以及 `verify_local.py` / `verify_oauth.py` 联调自检。 |
+| `httpx2` | `>=2.16.0` | 必选 | 支撑 `http_fetch` / `http_download` 安全抓取与流式下载，以及 `verify_local.py` / `verify_oauth.py` 联调自检。 |
 | `Send2Trash` | `==2.2.0` | 必选 | 支撑 `recycle_path` 将文件安全移入 Windows 回收站而非直接物理抹除。 |
 | `pywin32` | `>=311` | 必选（Windows） | 支撑 `background_job_control` 创建 Windows Job Object 托管后台子进程树及 Win32 路径检查。 |
-| `pypdf` | `>=5.0.0` | 推荐（可选降级） | 支撑 `read_document` 提取 `.pdf` 目录书签与分页文本；若未安装，其余 35 项工具与 `.docx/.xlsx/.pptx` 解析仍可正常使用。 |
+| `pypdf` | `>=5.0.0` | 推荐（可选降级） | 支撑 `read_document` 提取 `.pdf` 目录书签与分页文本；若未安装，其余 37 项工具与 `.docx/.xlsx/.pptx` 读写仍可正常使用。 |
 
 ### 3. 按需可选系统工具（Optional Host Tools）
 - **Git for Windows（`git.exe`）**：仅在调用 `git_status_diff` 工具时需要（自动从 `PATH`、`C:\Program Files\Git` 或 `D:\Program Files\Git` 探测）。
@@ -100,18 +101,18 @@ Cloudflare Tunnel (bin/cloudflared.exe)
 
 ---
 
-## 36 项内置工具一览
+## 38 项内置工具一览
 
 完整参数签名请查阅 [`gemini-skill/TOOLS-CHEATSHEET.md`](./gemini-skill/TOOLS-CHEATSHEET.md)：
 
 | 能力分类 | 数量 | 包含工具 |
 | :--- | :---: | :--- |
 | **代码、文件与 Git 只读探索** | 11 | `list_directory`、`directory_tree`、`search_names`、`search_text`、`file_info`、`file_outline`、`read_text`、`read_files_batch`、`read_file_chunk`、`compare_files`、`git_status_diff` |
-| **Office / PDF 直读与只读数据库** | 2 | `read_document`（原生支持 `.docx` / `.xlsx` / `.csv` / `.tsv` / `.pptx` / `.pdf`）、`query_sqlite`（强制只读 SQLite） |
-| **多模态看图、双屏截屏与剪贴板** | 4 | `view_image`（本地图片 + Word/PPT/ZIP 内嵌图）、`capture_screen`（多屏/指定窗口截图）、`read_clipboard`（文字/文件/`Win+Shift+S` 截图）、`write_clipboard` |
+| **Office / PDF 原生读写与只读数据库** | 3 | `read_document`（`.docx` / `.xlsx` / `.csv` / `.tsv` / `.pptx` / `.pdf` 直读）、`write_document`（零额外依赖原生生成带表格/插图的 `.docx` 与带公式/筛选的 `.xlsx`）、`query_sqlite`（强制只读 SQLite） |
+| **多模态看图、双屏截屏与剪贴板** | 4 | `view_image`（本地图片 + Word/PPT/ZIP 内嵌图 + `crop_box` 局部原图裁剪）、`capture_screen`（多屏/指定窗口截图）、`read_clipboard`（文字/文件/`Win+Shift+S` 截图）、`write_clipboard` |
 | **精准编辑、文件管理与安全归档** | 10 | `edit_text`、`apply_edits`（最多 15 文件原子修改回滚）、`write_text`、`write_file_chunk`、`create_directory`、`copy_path`、`move_path`、`recycle_path`、`inspect_archive`、`manage_archive` |
 | **终端、后台长任务与系统/端口诊断** | 6 | `run_local_task`、`run_command`、`background_job_control`、`background_job_status`、`system_diagnostics`、`inspect_processes_ports` |
-| **安全网页抓取与跨对话持久记忆** | 3 | `http_fetch`（自动识别系统代理 + 防 SSRF）、`memory_read`、`memory_write` |
+| **安全网页抓取、流式下载与跨对话记忆** | 4 | `http_fetch`（自动识别系统代理 + 防 SSRF）、`http_download`（最大 200 MiB 公网文件流式下载 + SHA-256 校验）、`memory_read`、`memory_write` |
 
 ---
 
@@ -129,14 +130,15 @@ python -m venv .venv
 
 > 若本机使用 `uv`，也可执行：`uv venv .venv --python 3.12` 后运行 `uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt`。
 
-### 2. 初始化本地配置文件
+### 2. 初始化本地配置与一键生成 Keycloak 身份模板
 
 ```powershell
-# 生成 config.json 与默认最小权限沙箱 file-scope.json（仅开放 ./pilot 目录）
-.\scripts\init-config.ps1 -PublicUrl "https://mcp.yourdomain.com"
+# 一键生成 config.json、最小权限沙箱 file-scope.json（./pilot）以及随机强口令 Keycloak 导入模板
+.\scripts\init-config.ps1 -PublicUrl "https://mcp.yourdomain.com" -BootstrapIdentity
 ```
 
-> 如需开放本机所有磁盘（自动屏蔽 `C:\Windows`、`Program Files`、`.ssh`、浏览器 `User Data` 与 MCP 自身目录），可追加 `-AllDrives` 参数，或参考 [`file-scope.all-drives.example.json`](./file-scope.all-drives.example.json) 自定义 `file-scope.json`。
+> - 执行 `-BootstrapIdentity` 会自动在 `.private/` 下生成随机强密钥的 `identity-client.json`、`owner-login.txt` 与 `gemini-realm.json`（首次执行 `.\manage.ps1 start` 时，`start-identity.ps1` 会自动将该 Realm 导入 Keycloak，免去手动进后台配置）。
+> - 如需开放本机所有磁盘（自动屏蔽 `C:\Windows`、`Program Files`、`.ssh`、浏览器 `User Data` 与 MCP 自身目录），可追加 `-AllDrives` 参数，或参考 [`file-scope.all-drives.example.json`](./file-scope.all-drives.example.json) 自定义 `file-scope.json`。
 
 ### 3. 放置运行组件与本地凭据
 1. 在 `bin/` 目录下放置 `jdk-*`（或配置系统 `JAVA_HOME`）、`keycloak-*` 和 `cloudflared.exe`（`manage.ps1` 会自动扫描匹配最新目录版本，无需写死版本号）。
@@ -149,41 +151,36 @@ python -m venv .venv
    - `owner-login.txt`（供本地 OAuth 自动化回归脚本读取）：Keycloak 单用户账号密码
    - `gemini-oauth-client.txt`（可选推荐）：为 Gemini 预注册的 `Client ID: <uuid>` 与 `Client Secret: ...`
 
-### 4. 一键启动服务与打开置顶实时看板
+### 4. 一键启动服务、托盘常驻助手与全链路体检
 
 ```powershell
-.\manage.ps1 start           # 后台静默启动 Keycloak、MCP 服务与 Cloudflare 隧道
-.\manage.ps1 status          # 查看各服务进程 PID、端口、隧道连接数与 HUD 状态
-.\manage.ps1 monitor         # 弹出本地实时工作台（点右上角「📌 置顶悬浮窗」即可钉在屏幕任意角落）
-.\manage.ps1 restart mcp     # 更新代码或权限范围后秒级热重载 MCP（不断开公网隧道）
-.\manage.ps1 stop            # 安全停止全部服务
-```
-
-如需设置 Windows 登录自动后台静默启动：
-
-```powershell
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PWD\manage.ps1`" start"
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
-Register-ScheduledTask -TaskName 'GeminiLocalMcpAutoStart' -Action $action -Trigger $trigger -Settings $settings -Force
+.\manage.ps1 start               # 后台静默启动 Keycloak、MCP 服务、Cloudflare 隧道与系统托盘图标（加 -NoTray 可不启托盘）
+.\manage.ps1 tray                # 单独启动右下角 Windows 系统托盘常驻管家
+.\manage.ps1 doctor              # 一键全链路体检（配置、运行组件、凭据、端口、公网连通性与自启动状态）
+.\manage.ps1 status              # 查看各服务进程 PID、端口、隧道连接数、HUD 与托盘状态
+.\manage.ps1 monitor             # 弹出本地实时工作台（点右上角「📌 置顶悬浮窗」即可钉在屏幕任意角落）
+.\manage.ps1 logs -Tail 80       # 聚合查看各服务最新标准输出/错误日志（支持 -Follow 实时追踪）
+.\manage.ps1 restart mcp         # 更新代码或权限范围后秒级热重载 MCP（不断开公网隧道）
+.\manage.ps1 autostart install   # 一键注册 Windows 登录后台自动启动任务（支持 status / uninstall）
+.\manage.ps1 stop                # 安全优雅停止全部服务与托盘
 ```
 
 ### 5. 在 Gemini 中关联应用并导入专属 Skill
 1. 打开 `https://gemini.google.com` → **设置 → 关联应用（Connected Apps）→ 添加自定义应用**，填入 `https://mcp.yourdomain.com/mcp`（如配置了预注册客户端，在「其他设置」填入 Client ID 与 Secret），按提示完成一次本机登录授权。
 2. **同步新工具架构**：每次服务端新增或修改工具后，访问 [Gemini Developer Mode](https://gemini.google.com/devmode) → **Tool schemas** → 点击 **Sync schema**。
-3. **导入配套技能包**：打开 Gemini **技能（Skills）** 页面，直接将本仓库下的 **[`gemini-skill`](./gemini-skill)** 文件夹拖入上传框（注意直接拖文件夹或内部 `.md` 文件，不要压缩成 `.zip`），即可激活分段播报与 36 工具最佳组合策略。
+3. **导入配套技能包**：打开 Gemini **技能（Skills）** 页面，直接将本仓库下的 **[`gemini-skill`](./gemini-skill)** 文件夹拖入上传框（注意直接拖文件夹或内部 `.md` 文件，不要压缩成 `.zip`），即可激活分段播报与 38 工具最佳组合策略。
 
 ---
 
 ## 本地自检与端到端验证
 
-无需配置公网域名或 Keycloak，克隆安装依赖后即可直接运行完整离线自检（覆盖全部 36 项工具、全盘保护与 NTFS 短路径拦截、压缩包穿越拦截、只读 SQLite、防 SSRF、后台进程树清理及多对话看板迁移）：
+无需配置公网域名或 Keycloak，克隆安装依赖后即可直接运行完整离线自检（覆盖全部 38 项工具、原生 Office 读写、局部看图裁剪、全盘保护与 NTFS 短路径拦截、压缩包穿越拦截、只读 SQLite、防 SSRF 下载、后台进程树清理及多对话看板 CSRF 防护）：
 
 ```powershell
 .\.venv\Scripts\python.exe .\verify_local.py
 ```
 
-公网服务启动后，可运行完整 OAuth 2.1 + PKCE + 令牌刷新 + 36 工具端到端联调（若本机开启了系统代理，可通过 `--proxy http://127.0.0.1:7890` 指定）：
+公网服务启动后，可运行完整 OAuth 2.1 + PKCE + 令牌刷新 + 38 工具端到端联调（若本机开启了系统代理，可通过 `--proxy http://127.0.0.1:7890` 指定）：
 
 ```powershell
 .\.venv\Scripts\python.exe .\verify_oauth.py --public --client-auth client_secret_post --browser-handoff

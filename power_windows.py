@@ -55,6 +55,7 @@ function ConvertTo-Png([System.Drawing.Image]$bitmap, [int]$maximum) {
 _RESIZE = _DRAWING + """
 $source = [IO.MemoryStream]::new([Convert]::FromBase64String($request.data))
 $converted = $null
+$crop = $request.crop
 try {
     try {
         $bitmap = [Drawing.Image]::FromStream($source)
@@ -65,6 +66,12 @@ try {
             $source, [Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat,
             [Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
         $frame = $decoder.Frames[0]
+        if ($crop) {
+            Add-Type -AssemblyName WindowsBase
+            $rect = [Windows.Int32Rect]::new($crop[0], $crop[1], $crop[2], $crop[3])
+            $frame = [Windows.Media.Imaging.CroppedBitmap]::new($frame, $rect)
+            $crop = $null
+        }
         $scale = [Math]::Min(1.0, $request.maximum / [double][Math]::Max($frame.PixelWidth, $frame.PixelHeight))
         $transform = [Windows.Media.ScaleTransform]::new($scale, $scale)
         $scaled = [Windows.Media.Imaging.TransformedBitmap]::new($frame, $transform)
@@ -75,7 +82,15 @@ try {
         $converted.Position = 0
         $bitmap = [Drawing.Image]::FromStream($converted)
     }
-    try { ConvertTo-Png $bitmap $request.maximum } finally { $bitmap.Dispose() }
+    try {
+        if ($crop) {
+            $rect = [Drawing.Rectangle]::new($crop[0], $crop[1], $crop[2], $crop[3])
+            $region = $bitmap.Clone($rect, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            try { ConvertTo-Png $region $request.maximum } finally { $region.Dispose() }
+        } else {
+            ConvertTo-Png $bitmap $request.maximum
+        }
+    } finally { $bitmap.Dispose() }
 } finally {
     if ($converted) { $converted.Dispose() }
     $source.Dispose()
@@ -279,7 +294,10 @@ def _image_payload(result: dict, metadata: dict) -> list:
     return [Image(data=data, format=fmt), {**metadata, "width": width, "height": height, "bytes": len(data)}]
 
 
-def view_image(files: ScopedFiles, path: str, archive_member: str | None, max_dimension: int) -> list:
+def view_image(
+    files: ScopedFiles, path: str, archive_member: str | None, max_dimension: int,
+    crop_box: list[int] | None = None,
+) -> list:
     if not 1 <= max_dimension <= 8192:
         raise ToolError("max_dimension must be between 1 and 8192.")
     source = files.file_path(path)
@@ -314,9 +332,20 @@ def view_image(files: ScopedFiles, path: str, archive_member: str | None, max_di
     fmt, width, height = image_dimensions(data)
     if not (width > 0 and height > 0 and width * height <= 100_000_000):
         raise ToolError("Image dimensions are invalid or exceed the 100-megapixel decoding limit.")
-    metadata = {"path": files.display_path(source), "archive_member": archive_member}
-    if fmt == "bmp" or max(width, height) > max_dimension or len(data) > IMAGE_OUTPUT_LIMIT:
-        result = _powershell(_RESIZE, {"data": base64.b64encode(data).decode("ascii"), "maximum": max_dimension})
+    if crop_box is not None:
+        if len(crop_box) != 4 or any(type(value) is not int for value in crop_box):
+            raise ToolError("crop_box must contain four integers: [x, y, width, height].")
+        x, y, crop_width, crop_height = crop_box
+        if x < 0 or y < 0 or crop_width < 1 or crop_height < 1 or x + crop_width > width or y + crop_height > height:
+            raise ToolError(f"crop_box must fit within the original {width} × {height} image.")
+    metadata = {
+        "path": files.display_path(source), "archive_member": archive_member,
+        "original_width": width, "original_height": height, "crop_box": crop_box,
+    }
+    if crop_box is not None or fmt == "bmp" or max(width, height) > max_dimension or len(data) > IMAGE_OUTPUT_LIMIT:
+        result = _powershell(_RESIZE, {
+            "data": base64.b64encode(data).decode("ascii"), "maximum": max_dimension, "crop": crop_box,
+        })
         return _image_payload(result, {**metadata, "format": "png"})
     return [Image(data=data, format=fmt), {**metadata, "format": fmt, "width": width, "height": height, "bytes": len(data)}]
 

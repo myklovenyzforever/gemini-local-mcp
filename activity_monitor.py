@@ -1,17 +1,28 @@
 import asyncio
+import html
 import json
 import os
+import re
+import secrets
+import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
-from contextlib import asynccontextmanager
+from collections import OrderedDict
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Callable
 
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_access_token, get_http_headers
 from fastmcp.server.middleware import Middleware
+
+import power_windows
+from drive_files import ScopedFiles
+from power_jobs import BackgroundJobManager
 
 
 MONITOR_HOST = "127.0.0.1"
@@ -19,6 +30,7 @@ MONITOR_PORT = 17662
 MAX_CONVERSATIONS = 60
 MAX_ITEMS = 800
 MAX_PREVIEW_CHARS = 3600
+MAX_SESSION_HEADERS = 256
 
 TURN_GAP_SECONDS = 45.0
 CONV_IDLE_SPLIT_SECONDS = 25 * 60.0
@@ -31,11 +43,12 @@ HISTORY_VERSION = 3
 
 WRITE_TOOLS = {
     "edit_text", "apply_edits", "write_text", "write_file_chunk", "create_directory", "copy_path",
-    "move_path", "recycle_path", "write_clipboard", "manage_archive", "memory_write",
+    "move_path", "recycle_path", "write_clipboard", "manage_archive", "memory_write", "write_document", "http_download",
 }
 CMD_TOOLS = {"run_command", "run_local_task", "background_job_control", "background_job_status"}
 POWER_TOOL_LABELS = {
     "read_document": ("📑", "读取文档"),
+    "write_document": ("📝", "生成文档"),
     "view_image": ("🖼️", "查看图片"),
     "capture_screen": ("📸", "截取屏幕"),
     "read_clipboard": ("📋", "读取剪贴板"),
@@ -50,6 +63,7 @@ POWER_TOOL_LABELS = {
     "system_diagnostics": ("🖥️", "系统诊断"),
     "inspect_processes_ports": ("🔌", "查看进程与端口"),
     "http_fetch": ("🌐", "获取网页"),
+    "http_download": ("⬇️", "下载文件"),
     "memory_read": ("📓", "读取备忘"),
     "memory_write": ("📝", "更新备忘"),
 }
@@ -60,24 +74,36 @@ def _short(val: Any, limit: int = 90) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def extract_workspace_hint(tool_name: str, args: dict[str, Any]) -> str:
-    candidates: list[str] = []
-    for key in ("cwd", "repo_path", "path", "source", "destination", "left_path", "right_path", "db_path", "target_path", "archive_path"):
-        if isinstance(args.get(key), str) and args[key].strip():
-            candidates.append(args[key].strip())
-    if not candidates and tool_name == "read_files_batch":
-        for item in (args.get("requests") or [])[:3]:
-            if isinstance(item, dict) and item.get("path"):
-                candidates.append(str(item["path"]))
-    if not candidates and tool_name == "apply_edits":
-        for item in (args.get("files") or [])[:3]:
-            if isinstance(item, dict) and item.get("path"):
-                candidates.append(str(item["path"]))
+def _primary_path(tool_name: str, values: dict[str, Any], *, workspace: bool = False) -> str:
+    shared = ("left_path", "right_path", "db_path", "target_path", "archive_path", "destination_path")
+    if workspace:
+        keys = ("cwd", "repo_path", "path", "source", "destination", *shared)
+    else:
+        keys = ("path", "destination_path", "destination", "cwd", "repo_path", *shared[:-1], "source")
+        if tool_name == "manage_archive" and values.get("action") == "create":
+            keys = ("archive_path", *keys)
+    for key in keys:
+        value = values.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    batch_key = {"read_files_batch": "requests", "apply_edits": "files"}.get(tool_name)
+    if batch_key is not None:
+        for field in (batch_key, "results"):
+            items = values.get(field)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+                    return item["path"]
+    return ""
 
-    if not candidates:
+
+def extract_workspace_hint(tool_name: str, args: dict[str, Any]) -> str:
+    target = _primary_path(tool_name, args, workspace=True)
+    if not target:
         return ""
 
-    raw = candidates[0].replace("/", "\\").strip()
+    raw = target.replace("/", "\\").strip()
     parts = [part for part in raw.split("\\") if part and part != "."]
     if not parts:
         return ""
@@ -224,8 +250,12 @@ def _describe_power_call(name: str, args: dict[str, Any]) -> tuple[str, str, str
     subtitle = ""
     if name == "read_document":
         subtitle = f"工作表：{args['sheet']}" if args.get("sheet") else "文档文本与表格"
+    elif name == "write_document":
+        subtitle = "工作表、公式与筛选" if str(path).casefold().endswith(".xlsx") else "段落、表格与图片"
     elif name == "view_image":
         subtitle = args.get("archive_member") or "原始图片文件"
+        if args.get("crop_box"):
+            subtitle = f"{subtitle} · 裁剪 {args['crop_box']}"
     elif name == "capture_screen":
         subtitle = "按窗口标题截取" if args.get("window_title") else f"显示器 {args.get('monitor', 1)}"
     elif name == "read_clipboard":
@@ -259,6 +289,9 @@ def _describe_power_call(name: str, args: dict[str, Any]) -> tuple[str, str, str
     elif name == "http_fetch":
         path = _display_url(args.get("url") or "")
         subtitle = args.get("method") or "GET"
+    elif name == "http_download":
+        path = args.get("destination_path") or ""
+        subtitle = _display_url(args.get("url") or "")
     elif name == "memory_read":
         subtitle = args.get("key") or args.get("tag") or args.get("query") or "列出备忘"
     elif name == "memory_write":
@@ -290,7 +323,8 @@ def _summarize_power_result(name: str, data: dict) -> tuple[str, str]:
     if name in ("view_image", "capture_screen") or (name == "read_clipboard" and data.get("kind") == "image"):
         if "width" in data and "height" in data:
             source = data.get("archive_member") or data.get("path") or data.get("source") or "剪贴板"
-            return f"图像 {data['width']} × {data['height']} · {data.get('bytes', 0)} 字节", str(source)
+            prefix = "裁剪图像" if data.get("crop_box") else "图像"
+            return f"{prefix} {data['width']} × {data['height']} · {data.get('bytes', 0)} 字节", str(source)
         return "已返回图像", ""
     if name == "read_clipboard":
         if data.get("kind") == "files":
@@ -306,7 +340,8 @@ def _summarize_power_result(name: str, data: dict) -> tuple[str, str]:
         if data.get("kind") == "directory":
             labels = (("仅左侧", "only_in_left"), ("仅右侧", "only_in_right"), ("内容变更", "modified"))
             report = "\n".join(f"{label}：{path}" for label, field in labels for path in (data.get(field) or [])[:20])
-            return f"目录对比 · {data.get('identical_count', 0)} 个文件相同", report
+            truncated = " · 已达扫描上限" if data.get("truncated") else ""
+            return f"目录对比 · {data.get('identical_count', 0)} 个文件相同{truncated}", report
         return ("文件相同" if data.get("identical") else "文件不同"), data.get("diff") or "\n".join(
             f"{label}：{data[side].get('bytes')} 字节 · SHA-256 {data[side].get('sha256')}"
             for label, side in (("左侧", "left"), ("右侧", "right")) if side in data
@@ -323,14 +358,15 @@ def _summarize_power_result(name: str, data: dict) -> tuple[str, str]:
         if "tables" in data:
             tables = data["tables"]
             return f"SQLite · {len(tables)} 个表或视图", "\n".join(
-                f"{table.get('name')} · {table.get('row_count')} 行" for table in tables[:35]
+                f"{table.get('name')} · " + (f"{table['row_count']} 行" if table.get("row_count") is not None else "未统计行数")
+                for table in tables[:35]
             )
         rows = data.get("rows") or []
         return f"SQLite · 返回 {len(rows)} 行", "\n".join(
             " | ".join(_short(value, 120) for value in row) for row in [data.get("columns", []), *rows[:20]]
         )
     if name in ("background_job_control", "background_job_status"):
-        states = {"running": "运行中", "stopped": "已停止", "completed": "已完成", "failed": "执行失败"}
+        states = {"running": "运行中", "stopping": "正在终止", "stopped": "已停止", "completed": "已完成", "failed": "执行失败"}
         if "jobs" in data:
             jobs = data["jobs"]
             return f"{len(jobs)} 个后台任务", "\n".join(
@@ -357,6 +393,11 @@ def _summarize_power_result(name: str, data: dict) -> tuple[str, str]:
     if name == "http_fetch":
         title = data.get("title") or _display_url(data.get("final_url") or "")
         return f"HTTP {data.get('status_code')} · {title}", data.get("content") or ""
+    if name == "http_download":
+        return f"已下载 {data.get('bytes_written', 0)} 字节", f"{data.get('path')}\nSHA-256 {data.get('sha256')}"
+    if name == "write_document":
+        kind = data.get("format", "").upper()
+        return f"已生成 {kind} · {data.get('bytes_written', 0)} 字节", data.get("path") or ""
     if name == "memory_read":
         entries = data.get("entries") or []
         return f"读取 {len(entries)} 条备忘", "\n".join(
@@ -461,13 +502,17 @@ class ActivityHub:
         *,
         storage_path: Path | None = None,
         gemini_client_id: str | None = None,
+        hud_token: str | None = None,
     ) -> None:
         self.storage_path = storage_path
         self.gemini_client_id = gemini_client_id
+        self.hud_token = secrets.token_urlsafe(24) if hud_token is None else hud_token
+        self.jobs: BackgroundJobManager | None = None
+        self.files: ScopedFiles | None = None
         self._seq = 0
         self._conv_seq = 0
         self._conversations: dict[str, dict[str, Any]] = {}
-        self._session_header_map: dict[str, str] = {}
+        self._session_header_map: OrderedDict[str, str] = OrderedDict()
         self._items: list[dict[str, Any]] = []
         self._by_id: dict[int, dict[str, Any]] = {}
         self._routing: dict[str, Any] = {
@@ -476,9 +521,41 @@ class ActivityHub:
             "force_next_new": False, # split very next Gemini call into a fresh conversation
             "hide_verify": True,     # hide system verification bucket by default
         }
-        self._subscribers: set[asyncio.Queue[str]] = set()
+        self._subscribers: dict[asyncio.Queue[str | None], Callable[[], None] | None] = {}
         self._save_handle: asyncio.TimerHandle | None = None
+        self._save_task: asyncio.Task | None = None
+        self._save_dirty = False
+        self._history_revision = 0
+        self._saved_revision = -1
+        self._disk_lock = threading.Lock()
         self._load_from_disk()
+
+    def attach_job_manager(self, jobs: BackgroundJobManager, loop: asyncio.AbstractEventLoop) -> None:
+        self.jobs = jobs
+
+        def on_change(job: dict) -> None:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._broadcast, {"type": "job", "job": job})
+
+        jobs.set_on_change(on_change)
+
+    def attach_files(self, files: ScopedFiles) -> None:
+        self.files = files
+
+    def path_action(self, path: str, action: str) -> str:
+        if self.files is None:
+            raise ToolError("本地路径操作不可用。")
+        if not isinstance(path, str) or not path or action not in ("open", "reveal", "copy"):
+            raise ToolError("请提供要操作的路径与有效的操作。")
+        resolved = self.files.resolve(path, allow_root=True)
+        if action == "copy":
+            power_windows.write_clipboard(str(resolved))
+        elif action == "open":
+            os.startfile(str(resolved))
+        else:
+            argument = str(resolved) if resolved.is_dir() else f"/select,{resolved}"
+            subprocess.Popen(["explorer.exe", argument])
+        return str(resolved)
 
     def _load_from_disk(self) -> None:
         if not self.storage_path or not self.storage_path.is_file():
@@ -508,8 +585,9 @@ class ActivityHub:
             if self._routing["target_conv_id"] not in self._conversations:
                 self._routing["target_conv_id"] = None
                 self._routing["mode"] = "auto"
+            self._prune_if_needed()
             if migrate_history:
-                self.flush_to_disk()
+                self._schedule_save()
         except (OSError, ValueError, TypeError):
             pass
 
@@ -563,7 +641,6 @@ class ActivityHub:
                     title=infer_auto_title(tool_name, args, workspace),
                     workspace_hint=workspace,
                     now=started_at,
-                    prune=False,
                 )
                 restored_convs.append(conv)
 
@@ -579,45 +656,79 @@ class ActivityHub:
         conv["last_call_at"] = completed_at
         conv["updated_at"] = max(completed_at, float(conv.get("created_at") or 0.0))
 
-    def flush_to_disk(self) -> None:
+    def _history_snapshot(self) -> tuple[int, dict[str, Any]]:
+        return self._history_revision, {
+            "version": HISTORY_VERSION,
+            "seq": self._seq,
+            "conv_seq": self._conv_seq,
+            "routing": {key: self._routing[key] for key in ("mode", "target_conv_id", "hide_verify")},
+            "conversations": [dict(conv) for conv in self._conversations.values()],
+            "items": [dict(item) for item in self._items],
+        }
+
+    def flush_to_disk(self, snapshot: tuple[int, dict[str, Any]] | None = None) -> None:
         if not self.storage_path:
             return
+        revision, payload = snapshot if snapshot is not None else self._history_snapshot()
+        with self._disk_lock:
+            if revision < self._saved_revision:
+                return
+            tmp_path = None
+            try:
+                self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+                data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                with tempfile.NamedTemporaryFile(dir=self.storage_path.parent, prefix=".hud-", delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                    tf.write(data)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                tmp_path.replace(self.storage_path)
+                self._saved_revision = revision
+                tmp_path = None
+            except OSError:
+                pass
+            finally:
+                if tmp_path is not None:
+                    with suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+
+    async def flush_pending(self) -> None:
+        if self._save_handle is not None:
+            self._save_handle.cancel()
+            self._save_handle = None
+        self._save_dirty = False
+        await asyncio.to_thread(self.flush_to_disk, self._history_snapshot() if self.storage_path else None)
+
+    def _begin_save(self) -> None:
+        self._save_handle = None
+        self._save_task = asyncio.create_task(self._save_in_background())
+
+    async def _save_in_background(self) -> None:
         try:
-            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "version": HISTORY_VERSION,
-                "seq": self._seq,
-                "conv_seq": self._conv_seq,
-                "routing": {
-                    "mode": self._routing["mode"],
-                    "target_conv_id": self._routing["target_conv_id"],
-                    "hide_verify": self._routing["hide_verify"],
-                },
-                "conversations": list(self._conversations.values()),
-                "items": self._items[-MAX_ITEMS:],
-            }
-            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            with tempfile.NamedTemporaryFile(dir=self.storage_path.parent, prefix=".hud-", delete=False) as tf:
-                tmp_path = Path(tf.name)
-                tf.write(data)
-                tf.flush()
-                os.fsync(tf.fileno())
-            tmp_path.replace(self.storage_path)
-        except OSError:
-            pass
+            while self._save_dirty:
+                self._save_dirty = False
+                await asyncio.to_thread(self.flush_to_disk, self._history_snapshot())
+                if self._save_dirty:
+                    await asyncio.sleep(0.6)
+        finally:
+            self._save_task = None
 
     def _schedule_save(self) -> None:
         if not self.storage_path:
             return
+        self._history_revision += 1
         try:
             loop = asyncio.get_running_loop()
-            if self._save_handle is not None:
-                self._save_handle.cancel()
-            self._save_handle = loop.call_later(0.6, self.flush_to_disk)
         except RuntimeError:
             self.flush_to_disk()
+            return
+        self._save_dirty = True
+        if self._save_handle is None and self._save_task is None:
+            self._save_handle = loop.call_later(0.6, self._begin_save)
 
     def _broadcast(self, payload: dict[str, Any]) -> None:
+        if not self._subscribers:
+            return
         msg = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         stale = []
         for q in self._subscribers:
@@ -626,7 +737,12 @@ class ActivityHub:
             except asyncio.QueueFull:
                 stale.append(q)
         for q in stale:
-            self._subscribers.discard(q)
+            on_overflow = self._subscribers.pop(q, None)
+            while not q.empty():
+                q.get_nowait()
+            q.put_nowait(None)
+            if on_overflow is not None:
+                on_overflow()
 
     def _broadcast_state(self) -> None:
         self._broadcast({"type": "state", "state": self.full_state()})
@@ -657,7 +773,6 @@ class ActivityHub:
         custom_title: bool = False,
         workspace_hint: str = "",
         now: float | None = None,
-        prune: bool = True,
     ) -> dict[str, Any]:
         ts = now if now is not None else time.time()
         self._conv_seq += 1
@@ -675,28 +790,42 @@ class ActivityHub:
             "last_call_at": 0.0,
         }
         self._conversations[cid] = conv
-        if prune:
-            self._prune_if_needed()
         return conv
 
-    def _prune_if_needed(self) -> None:
-        if len(self._items) > MAX_ITEMS:
-            excess = len(self._items) - MAX_ITEMS
-            removed = self._items[:excess]
-            self._items = self._items[excess:]
-            for it in removed:
-                self._by_id.pop(it["id"], None)
+    def _prune_session_headers(self) -> None:
+        for key, conv_id in list(self._session_header_map.items()):
+            if conv_id not in self._conversations:
+                del self._session_header_map[key]
 
-        gemini_convs = [c for c in self._conversations.values() if c.get("kind") != "verify" and not c.get("pinned")]
-        if len(gemini_convs) > MAX_CONVERSATIONS:
-            gemini_convs.sort(key=lambda c: c.get("updated_at", 0))
-            to_drop = {c["id"] for c in gemini_convs[: len(gemini_convs) - MAX_CONVERSATIONS]}
-            for cid in to_drop:
-                if cid == self._routing.get("target_conv_id"):
-                    continue
-                self._conversations.pop(cid, None)
-            self._items = [it for it in self._items if it.get("conv_id") in self._conversations]
-            self._by_id = {it["id"]: it for it in self._items}
+    def _prune_if_needed(self) -> tuple[list[int], list[str]]:
+        removed_convs = []
+        eligible = [c for c in self._conversations.values() if c.get("kind") != "verify" and not c.get("pinned")]
+        if len(eligible) > MAX_CONVERSATIONS:
+            active = {it["conv_id"] for it in self._items if it.get("status") == "running"}
+            active.add(self._routing.get("target_conv_id"))
+            eligible.sort(key=lambda c: c.get("updated_at", 0))
+            excess = len(eligible) - MAX_CONVERSATIONS
+            removed_convs = [c["id"] for c in eligible if c["id"] not in active][:excess]
+            for cid in removed_convs:
+                del self._conversations[cid]
+            self._prune_session_headers()
+
+        removed_items = []
+        if removed_convs or len(self._items) > MAX_ITEMS:
+            dropped_convs = set(removed_convs)
+            dropped_count = sum(item["conv_id"] in dropped_convs for item in self._items) if dropped_convs else 0
+            excess = max(0, len(self._items) - dropped_count - MAX_ITEMS)
+            kept = []
+            for item in self._items:
+                if item.get("status") != "running" and (excess > 0 or item["conv_id"] in dropped_convs):
+                    if item["conv_id"] not in dropped_convs:
+                        excess -= 1
+                    removed_items.append(item["id"])
+                    del self._by_id[item["id"]]
+                else:
+                    kept.append(item)
+            self._items = kept
+        return removed_items, removed_convs
 
     @staticmethod
     def _select_auto_conversation(
@@ -762,8 +891,9 @@ class ActivityHub:
 
         ws_hint = extract_workspace_hint(tool_name, args)
 
-        # 1. Explicit protocol session header if present
-        if session_header:
+        if self._routing["mode"] == "locked" and self._routing.get("target_conv_id") in self._conversations:
+            conv = self._conversations[self._routing["target_conv_id"]]
+        elif session_header:
             mapped_id = self._session_header_map.get(session_header)
             if mapped_id and mapped_id in self._conversations:
                 conv = self._conversations[mapped_id]
@@ -771,10 +901,9 @@ class ActivityHub:
                 auto_title = infer_auto_title(tool_name, args, ws_hint)
                 conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
                 self._session_header_map[session_header] = conv["id"]
-        # 2. Locked mode: route strictly into locked target conversation
-        elif self._routing["mode"] == "locked" and self._routing.get("target_conv_id") in self._conversations:
-            conv = self._conversations[self._routing["target_conv_id"]]
-        # 3. User clicked "+ 新对话" split trigger
+            self._session_header_map.move_to_end(session_header)
+            if len(self._session_header_map) > MAX_SESSION_HEADERS:
+                self._session_header_map.popitem(last=False)
         elif self._routing.get("force_next_new"):
             self._routing["force_next_new"] = False
             target_id = self._routing.get("target_conv_id")
@@ -786,7 +915,6 @@ class ActivityHub:
                 conv = self._create_conversation(title=auto_title, custom_title=False, workspace_hint=ws_hint, now=now)
                 self._routing["target_conv_id"] = conv["id"]
         else:
-            # 4. Smart Auto Clustering
             gemini_convs = [c for c in self._conversations.values() if c.get("kind") == "gemini"]
             conv = self._select_auto_conversation(gemini_convs, ws_hint, now)
             if conv is None:
@@ -832,16 +960,11 @@ class ActivityHub:
             "result_summary": "正在执行…",
             "preview": "",
         }
+        if target_path := _primary_path(tool_name, args):
+            entry["target_path"] = target_path
         self._items.append(entry)
         self._by_id[call_id] = entry
-        self._prune_if_needed()
-        self._broadcast({
-            "type": "upsert",
-            "item": entry,
-            "conversation": self._serialize_conv(conv),
-            "routing": self._routing,
-        })
-        self._schedule_save()
+        self._broadcast_call(entry)
         return call_id
 
     def finish_call(self, call_id: int, *, data: Any = None, error: str | None = None) -> None:
@@ -859,17 +982,26 @@ class ActivityHub:
             summary, preview = summarize_result(entry["tool"], data)
             entry["result_summary"] = summary
             entry["preview"] = preview
+            if isinstance(data, dict) and (target_path := _primary_path(entry["tool"], data)):
+                entry["target_path"] = target_path
 
         conv = self._conversations.get(entry["conv_id"])
         if conv:
             conv["updated_at"] = now
             conv["last_call_at"] = now
 
+        self._broadcast_call(entry)
+
+    def _broadcast_call(self, entry: dict[str, Any]) -> None:
+        removed_items, removed_convs = self._prune_if_needed()
+        conv = self._conversations.get(entry["conv_id"])
         self._broadcast({
             "type": "upsert",
             "item": entry,
             "conversation": self._serialize_conv(conv) if conv else None,
             "routing": self._routing,
+            "removed_item_ids": removed_items,
+            "removed_conv_ids": removed_convs,
         })
         self._schedule_save()
 
@@ -894,6 +1026,7 @@ class ActivityHub:
             "conversations": convs,
             "items": self._items,
             "routing": dict(self._routing),
+            "jobs": self.jobs.snapshot() if self.jobs is not None else [],
         }
 
     # --- Conversation Management Operations ---
@@ -906,6 +1039,7 @@ class ActivityHub:
             self._routing["force_next_new"] = False
         else:
             self._routing["force_next_new"] = True
+        self._prune_if_needed()
         self._broadcast_state()
         return self._serialize_conv(conv)
 
@@ -944,6 +1078,7 @@ class ActivityHub:
         if conv_id not in self._conversations:
             return False
         self._conversations.pop(conv_id, None)
+        self._prune_session_headers()
         self._items = [it for it in self._items if it.get("conv_id") != conv_id]
         self._by_id = {it["id"]: it for it in self._items}
         if self._routing.get("target_conv_id") == conv_id:
@@ -970,6 +1105,9 @@ class ActivityHub:
         dst["turn_counter"] = max_turn
         dst["updated_at"] = max(float(dst.get("updated_at", 0)), float(src.get("updated_at", 0)))
         self._conversations.pop(source_conv_id, None)
+        for key, conv_id in self._session_header_map.items():
+            if conv_id == source_conv_id:
+                self._session_header_map[key] = target_conv_id
         if self._routing.get("target_conv_id") == source_conv_id:
             self._routing["target_conv_id"] = target_conv_id
         self._broadcast_state()
@@ -993,6 +1131,7 @@ class ActivityHub:
             return False
         dst["turn_counter"] = new_turn
         dst["updated_at"] = time.time()
+        self._prune_if_needed()
         self._broadcast_state()
         return True
 
@@ -1000,6 +1139,7 @@ class ActivityHub:
         if scope == "all":
             pinned_ids = {cid for cid, c in self._conversations.items() if c.get("pinned")}
             self._conversations = {cid: c for cid, c in self._conversations.items() if cid in pinned_ids}
+            self._prune_session_headers()
             self._items = [it for it in self._items if it.get("conv_id") in pinned_ids]
             self._by_id = {it["id"]: it for it in self._items}
             if self._routing.get("target_conv_id") not in self._conversations:
@@ -1012,13 +1152,13 @@ class ActivityHub:
         self._broadcast_state()
 
     @asynccontextmanager
-    async def subscribe(self):
-        q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
-        self._subscribers.add(q)
+    async def subscribe(self, on_overflow: Callable[[], None] | None = None):
+        q: asyncio.Queue[str | None] = asyncio.Queue(maxsize=256)
+        self._subscribers[q] = on_overflow
         try:
             yield q
         finally:
-            self._subscribers.discard(q)
+            self._subscribers.pop(q, None)
 
 
 class ActivityMonitorMiddleware(Middleware):
@@ -1060,6 +1200,9 @@ class ActivityMonitorMiddleware(Middleware):
         )
         try:
             result = await call_next(context)
+        except asyncio.CancelledError:
+            self.hub.finish_call(call_id, error="调用已取消")
+            raise
         except Exception as exc:
             self.hub.finish_call(call_id, error=str(exc))
             raise
@@ -1100,6 +1243,7 @@ MONITOR_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="hud-token" content="__HUD_TOKEN__">
 <title>Gemini MCP 实时工作台</title>
 <style id="hudStyles">
   :root {
@@ -1118,6 +1262,7 @@ MONITOR_HTML = r"""<!doctype html>
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; font-size: 12.5px; line-height: 1.45; }
   button, input, select {
     font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border);
@@ -1146,6 +1291,7 @@ MONITOR_HTML = r"""<!doctype html>
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   .focus-banner.running { border-color: var(--run); }
+  .focus-banner.error { border-color: var(--err); color: var(--err); }
   .focus-main { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pulse { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--run); margin-right: 6px; animation: blink 1s infinite; }
   @keyframes blink { 0%,100%{opacity:1;} 50%{opacity:.25;} }
@@ -1204,7 +1350,19 @@ MONITOR_HTML = r"""<!doctype html>
   .search-input { width: 135px; padding: 3px 7px; font-size: 11.5px; }
 
   .feed { flex: 1; overflow-y: auto; padding: 9px 10px 24px; display: flex; flex-direction: column; gap: 9px; }
+  .activity-feed { display: flex; flex-direction: column; gap: 9px; flex-shrink: 0; }
   .empty { text-align: center; color: var(--muted); padding: 34px 12px; }
+  .job-section { background: var(--panel); border: 1px solid var(--border); border-radius: 9px; flex-shrink: 0; }
+  .job-section > summary { cursor: pointer; font-weight: 700; padding: 6px 9px; }
+  .job-list { display: grid; gap: 5px; max-height: min(34vh, 280px); overflow: auto; padding: 0 6px 6px; }
+  .job-card { border: 1px solid var(--border); background: var(--bg); border-radius: 7px; min-width: 0; }
+  .job-head { padding: 5px 7px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .job-command { flex: 1; min-width: 95px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .job-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .job-console summary { cursor: pointer; padding: 2px 7px 4px; color: var(--muted); }
+  .job-console pre { max-height: 130px; }
+  .path-actions { display: flex; flex-wrap: wrap; gap: 3px; }
+  .path-actions button { font-size: 11px; }
 
   /* Turn Group Card */
   .turn-card {
@@ -1257,9 +1415,16 @@ MONITOR_HTML = r"""<!doctype html>
 <body>
 <div id="appRoot"></div>
 <script>
+const hudTitle = document.title;
+const hudToken = document.querySelector('meta[name="hud-token"]').content;
 const store = {
   conversations: [],
   items: [],
+  jobs: [],
+  selectedConvId: '__auto_follow__',
+  filter: 'all',
+  notifications: false,
+  badgeCount: 0,
   routing: { mode: 'auto', target_conv_id: null, force_next_new: false, hide_verify: true },
   online: true,
   views: new Set(),
@@ -1277,10 +1442,89 @@ function esc(s) {
 async function apiPost(path, body = {}) {
   const r = await fetch(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-HUD-Token': hudToken },
     body: JSON.stringify(body),
   });
   return r.json();
+}
+
+function selectConversation(id) {
+  if (id !== store.selectedConvId) {
+    for (const view of store.views) view.inlineMode = null;
+    store.selectedConvId = id;
+  }
+}
+
+function jobIsActive(job) {
+  return job.status === 'running' || job.status === 'stopping';
+}
+
+function sortJobs(a, b) {
+  return Number(jobIsActive(b)) - Number(jobIsActive(a))
+    || (b.finished_at ?? b.started_at) - (a.finished_at ?? a.started_at);
+}
+
+let audioContext;
+function updateTitles() {
+  const title = store.badgeCount ? '(' + store.badgeCount + ') ' + hudTitle : hudTitle;
+  for (const view of store.views) view.doc.title = title;
+}
+
+function clearNotifications() {
+  if (!store.badgeCount) return;
+  store.badgeCount = 0;
+  updateTitles();
+}
+
+function toggleNotifications() {
+  store.notifications = !store.notifications;
+  if (!store.notifications) {
+    clearNotifications();
+    for (const timeout of turnAlerts.values()) clearTimeout(timeout);
+    turnAlerts.clear();
+  } else if (window.AudioContext) {
+    try {
+      audioContext ??= new AudioContext();
+      audioContext.resume().catch(() => {});
+    } catch {}
+  }
+  renderAllViews();
+}
+
+function signalCompletion(error) {
+  if (!store.notifications) return;
+  store.badgeCount++;
+  updateTitles();
+  if (audioContext?.state !== 'running') return;
+  const tone = audioContext.createOscillator();
+  const volume = audioContext.createGain();
+  const now = audioContext.currentTime;
+  tone.frequency.setValueAtTime(error ? 440 : 660, now);
+  tone.frequency.setValueAtTime(error ? 280 : 880, now + 0.10);
+  volume.gain.setValueAtTime(0.10, now);
+  volume.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+  tone.connect(volume).connect(audioContext.destination);
+  tone.start(now);
+  tone.stop(now + 0.24);
+}
+
+const turnAlerts = new Map();
+function trackTurn(item, previous) {
+  if (!store.notifications || (store.routing.hide_verify && item.conv_id === 'conv_system_verify')) return;
+  const key = item.conv_id + ':' + item.turn_index;
+  clearTimeout(turnAlerts.get(key));
+  turnAlerts.delete(key);
+  if (item.status === 'running' || previous?.status !== 'running') return;
+  const steps = store.items.filter(step => step.conv_id === item.conv_id && step.turn_index === item.turn_index);
+  if (steps.length < 2) return;
+  if (item.status === 'error') {
+    signalCompletion(true);
+  } else if (!steps.some(step => step.status === 'running' || step.status === 'error')) {
+    turnAlerts.set(key, setTimeout(() => {
+      turnAlerts.delete(key);
+      if (store.conversations.some(conv => conv.id === item.conv_id)) signalCompletion(false);
+    }, 2000));
+  }
 }
 
 function summarizeTurn(steps) {
@@ -1328,26 +1572,27 @@ class HudView {
   constructor(doc, isPip = false) {
     this.doc = doc;
     this.isPip = isPip;
-    this.selectedConvId = '__auto_follow__'; // '__all__' or conv_id or '__auto_follow__'
-    this.filter = 'all'; // 'all' | 'write' | 'cmd' | 'error'
     this.search = '';
     this.inlineMode = null; // null | 'rename' | 'merge' | 'confirm_delete'
     this.collapsedTurns = new Set();
     this.openSteps = new Set();
+    this.jobCards = new Map();
     this.mountShell();
+    this.doc.defaultView.addEventListener('focus', clearNotifications);
   }
 
   effectiveConvId(visibleConvs) {
-    if (this.selectedConvId === '__all__') return '__all__';
-    const runningItem = store.items.slice().reverse().find(x => x.status === 'running');
-    if (this.selectedConvId === '__auto_follow__') {
+    if (store.selectedConvId === '__all__') return '__all__';
+    if (store.selectedConvId === '__auto_follow__') {
+      const visibleIds = new Set(visibleConvs.map(conv => conv.id));
+      const runningItem = store.items.findLast(x => x.status === 'running' && visibleIds.has(x.conv_id));
       if (runningItem) return runningItem.conv_id;
-      if (store.routing.target_conv_id && visibleConvs.some(c => c.id === store.routing.target_conv_id)) {
+      if (visibleIds.has(store.routing.target_conv_id)) {
         return store.routing.target_conv_id;
       }
       return visibleConvs[0]?.id || '__all__';
     }
-    if (visibleConvs.some(c => c.id === this.selectedConvId)) return this.selectedConvId;
+    if (visibleConvs.some(c => c.id === store.selectedConvId)) return store.selectedConvId;
     return visibleConvs[0]?.id || '__all__';
   }
 
@@ -1374,6 +1619,7 @@ class HudView {
               <button data-act="new-conv" title="切分一个新对话（在 Gemini 新开聊天时点一下）">➕ 新对话</button>
               <button id="lockModeBtn" data-act="toggle-lock" title="把后续所有 Gemini 工具调用固定归入当前选中对话">🎯 自动分流</button>
               <button id="toggleVerifyBtn" class="ghost" data-act="toggle-verify" title="显示或隐藏系统连接自检记录" style="display:none">🧪</button>
+              <button id="notifyBtn" class="ghost" data-act="toggle-notify" aria-pressed="false" title="任务和多步骤操作完成提醒">🔔</button>
               ${this.isPip ? '' : '<button data-act="open-pip" class="primary" title="弹出置顶悬浮小窗（支持完整按对话分类操作）">📌 置顶悬浮窗</button>'}
             </div>
           </div>
@@ -1395,7 +1641,13 @@ class HudView {
 
           <section class="main-pane">
             <div id="convToolbar" class="conv-toolbar"></div>
-            <div id="feedPane" class="feed"></div>
+            <div class="feed">
+              <details id="jobSection" class="job-section" open hidden>
+                <summary id="jobTitle">⚙️ 后台长任务</summary>
+                <div id="jobList" class="job-list"></div>
+              </details>
+              <div id="feedPane" class="activity-feed"></div>
+            </div>
           </section>
         </div>
       </div>
@@ -1403,6 +1655,12 @@ class HudView {
     `;
 
     root.addEventListener('click', ev => this.handleClick(ev));
+    root.addEventListener('toggle', ev => {
+      if (!ev.target.matches('details.step')) return;
+      const id = Number(ev.target.dataset.id);
+      if (ev.target.open) this.openSteps.add(id);
+      else this.openSteps.delete(id);
+    }, true);
     root.addEventListener('input', ev => {
       if (ev.target.id === 'searchBox') {
         this.search = ev.target.value;
@@ -1442,17 +1700,10 @@ class HudView {
   }
 
   async handleClick(ev) {
-    const stepEl = ev.target.closest('details.step');
-    if (stepEl && ev.target.closest('summary')) {
-      setTimeout(() => {
-        const id = Number(stepEl.dataset.id);
-        if (stepEl.open) this.openSteps.add(id);
-        else this.openSteps.delete(id);
-      }, 0);
-      return;
-    }
-
+    clearNotifications();
     const btn = ev.target.closest('[data-act]');
+    const stepEl = ev.target.closest('details.step');
+
     if (!btn) {
       const turnHead = ev.target.closest('.turn-head');
       if (turnHead && !ev.target.closest('select')) {
@@ -1467,21 +1718,42 @@ class HudView {
     const act = btn.dataset.act;
     if (act === 'open-pip') {
       openPipWindow();
-    } else if (act === 'select-conv') {
-      this.selectedConvId = btn.dataset.cid;
-      this.inlineMode = null;
-      if (this.selectedConvId !== '__all__') {
-        await apiPost('/api/conversations/routing', { target_conv_id: this.selectedConvId });
+    } else if (act === 'toggle-notify') {
+      toggleNotifications();
+    } else if (act === 'path-action') {
+      ev.preventDefault();
+      try {
+        const action = btn.dataset.action;
+        const res = await apiPost('/api/path/action', { path: stepEl.dataset.path, action });
+        this.toast(res.ok ? { open: '已打开', reveal: '已定位', copy: '已复制路径' }[action] : (res.error || '路径操作失败'));
+      } catch {
+        this.toast('路径操作失败');
       }
-      this.render();
+    } else if (act === 'stop-job') {
+      btn.disabled = true;
+      try {
+        const res = await apiPost('/api/jobs/stop', { job_id: btn.dataset.job });
+        if (res.ok) applyJob(res.job);
+        else this.toast(res.error || '终止任务失败');
+      } catch {
+        this.toast('终止任务失败');
+      } finally {
+        btn.disabled = false;
+      }
+    } else if (act === 'select-conv') {
+      selectConversation(btn.dataset.cid);
+      renderAllViews();
+      if (store.selectedConvId !== '__all__') {
+        await apiPost('/api/conversations/routing', { target_conv_id: store.selectedConvId });
+      }
     } else if (act === 'new-conv') {
       const res = await apiPost('/api/conversations/new', { lock: store.routing.mode === 'locked' });
       if (res.conversation?.id) {
-        this.selectedConvId = res.conversation.id;
+        selectConversation(res.conversation.id);
         this.inlineMode = 'rename';
       }
       this.toast('已新建对话分组，后续调用将归入此处');
-      this.render();
+      renderAllViews();
     } else if (act === 'toggle-lock') {
       const visible = this.getVisibleConvs();
       const curId = this.effectiveConvId(visible);
@@ -1496,15 +1768,16 @@ class HudView {
         } else {
           await apiPost('/api/conversations/routing', { mode: 'locked', target_conv_id: targetId });
         }
-        this.selectedConvId = targetId || '__auto_follow__';
+        selectConversation(targetId || '__auto_follow__');
         this.toast('已锁定：后续所有调用固定归入当前对话');
       }
+      renderAllViews();
     } else if (act === 'toggle-verify') {
       await apiPost('/api/conversations/routing', { hide_verify: !store.routing.hide_verify });
       this.toast(store.routing.hide_verify ? '已显示系统自检记录' : '已隐藏系统自检记录');
     } else if (act === 'filter') {
-      this.filter = btn.dataset.val;
-      this.render();
+      store.filter = btn.dataset.val;
+      renderAllViews();
     } else if (act === 'pin-conv') {
       const cid = btn.dataset.cid;
       const conv = store.conversations.find(c => c.id === cid);
@@ -1527,9 +1800,10 @@ class HudView {
       const dst = sel?.value;
       if (src && dst) {
         await apiPost('/api/conversations/merge', { source_conv_id: src, target_conv_id: dst });
-        this.selectedConvId = dst;
+        selectConversation(dst);
         this.inlineMode = null;
         this.toast('已合并对话记录');
+        renderAllViews();
       }
     } else if (act === 'ask-delete') {
       this.inlineMode = this.inlineMode === 'confirm_delete' ? null : 'confirm_delete';
@@ -1539,13 +1813,14 @@ class HudView {
       this.inlineMode = null;
       if (cid === '__all__') {
         await apiPost('/api/clear', { scope: 'all' });
-        this.selectedConvId = '__auto_follow__';
+        selectConversation('__auto_follow__');
         this.toast('已清空未置顶历史');
       } else if (cid) {
         await apiPost('/api/conversations/delete', { conv_id: cid });
-        this.selectedConvId = '__auto_follow__';
+        selectConversation('__auto_follow__');
         this.toast('已删除该对话');
       }
+      renderAllViews();
     } else if (act === 'cancel-inline') {
       this.inlineMode = null;
       this.render();
@@ -1589,12 +1864,77 @@ class HudView {
       vBtn.style.opacity = store.routing.hide_verify ? '0.45' : '1';
       vBtn.title = store.routing.hide_verify ? '当前已隐藏系统自检（点击显示）' : '正在显示系统自检（点击隐藏）';
     }
+    const notify = this.doc.getElementById('notifyBtn');
+    notify.setAttribute('aria-pressed', String(store.notifications));
+    notify.title = store.notifications ? '关闭声音与标题提醒' : '开启声音与标题提醒';
+    notify.style.opacity = store.notifications ? '1' : '0.55';
 
     this.renderFocusBanner();
     this.renderConvStrip(visibleConvs, curId);
     this.renderSidebar(visibleConvs, curId);
     this.renderConvToolbar(visibleConvs, curId);
     this.renderFeedOnly(visibleConvs, curId);
+    this.renderJobs();
+  }
+
+  renderJobs() {
+    const section = this.doc.getElementById('jobSection');
+    const list = this.doc.getElementById('jobList');
+    section.hidden = store.jobs.length === 0;
+    const activeCount = store.jobs.filter(jobIsActive).length;
+    this.doc.getElementById('jobTitle').textContent = activeCount ? '⚙️ 后台长任务 · ' + activeCount + ' 个运行中' : '⚙️ 后台长任务';
+    const retained = new Set(store.jobs.map(job => job.job_id));
+    for (const [id, card] of this.jobCards) {
+      if (!retained.has(id)) {
+        card.remove();
+        this.jobCards.delete(id);
+      }
+    }
+    const labels = { running: '运行中', stopping: '正在终止', completed: '已完成', failed: '失败', stopped: '已停止' };
+    const colors = { running: 'running', stopping: 'running', completed: 'done', failed: 'error' };
+    const jobs = store.jobs.slice().sort(sortJobs);
+    for (const [index, job] of jobs.entries()) {
+      let card = this.jobCards.get(job.job_id);
+      if (!card) {
+        card = this.doc.createElement('article');
+        card.className = 'job-card';
+        card.innerHTML = `
+          <div class="job-head">
+            <span class="job-command"></span><span class="badge"></span><span class="job-time"></span>
+            <button class="ghost danger" data-act="stop-job">⏹ 终止任务</button>
+          </div>
+          <details class="job-console"><summary>stdout / stderr</summary><pre></pre></details>
+        `;
+        card.querySelector('button').dataset.job = job.job_id;
+        this.jobCards.set(job.job_id, card);
+      }
+      if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
+      const command = card.querySelector('.job-command');
+      command.textContent = job.command;
+      command.title = (job.cwd || '') + '\n' + job.command;
+      const badge = card.querySelector('.badge');
+      badge.textContent = labels[job.status] || job.status;
+      badge.className = 'badge ' + (colors[job.status] || '');
+      card.querySelector('button').hidden = job.status !== 'running';
+      const consoleOutput = card.querySelector('pre');
+      const output = [job.stdout && 'stdout\n' + job.stdout, job.stderr && 'stderr\n' + job.stderr]
+        .filter(Boolean).join('\n\n') || '暂无输出';
+      if (consoleOutput.textContent !== output) {
+        const follow = consoleOutput.scrollHeight - consoleOutput.scrollTop - consoleOutput.clientHeight < 8;
+        consoleOutput.textContent = output;
+        if (follow) consoleOutput.scrollTop = consoleOutput.scrollHeight;
+      }
+      if (!jobIsActive(job)) card.querySelector('.job-time').textContent = fmtMs(1000 * job.elapsed_seconds);
+    }
+    this.renderJobTimers();
+  }
+
+  renderJobTimers() {
+    for (const job of store.jobs) {
+      if (!jobIsActive(job)) continue;
+      const timer = this.jobCards.get(job.job_id)?.querySelector('.job-time');
+      if (timer) timer.textContent = fmtMs(Math.max(0, Date.now() - job.started_at * 1000));
+    }
   }
 
   renderFocusBanner() {
@@ -1607,6 +1947,8 @@ class HudView {
       ? store.items.filter(x => x.conv_id !== 'conv_system_verify')
       : store.items;
     const running = visibleItems.slice().reverse().find(x => x.status === 'running');
+    const last = visibleItems[visibleItems.length - 1];
+    banner.classList.toggle('error', !running && last?.status === 'error');
     if (running) {
       const conv = store.conversations.find(c => c.id === running.conv_id);
       const prefix = conv ? `[${conv.title}] ` : '';
@@ -1615,11 +1957,11 @@ class HudView {
       timerEl.textContent = fmtMs(Math.max(0, Date.now() - Math.round(running.started_at * 1000)));
     } else {
       banner.classList.remove('running');
-      const last = visibleItems[visibleItems.length - 1];
       if (last) {
         const conv = store.conversations.find(c => c.id === last.conv_id);
         const prefix = conv ? `[${conv.title}] ` : '';
-        textEl.textContent = `最近完成：${prefix}${last.icon} ${last.title}`;
+        const label = last.status === 'error' ? '最近异常：' : '最近完成：';
+        textEl.textContent = `${label}${prefix}${last.icon} ${last.title}`;
         timerEl.textContent = fmtMs(last.duration_ms);
       } else {
         textEl.textContent = '空闲待命 · 等待 Gemini Desktop 调用工具…';
@@ -1755,7 +2097,7 @@ class HudView {
     const filterRow = `
       <div class="filter-row">
         <div class="chips">
-          ${filters.map(([k, lbl]) => `<span class="chip ${this.filter === k ? 'active' : ''}" data-act="filter" data-val="${k}">${lbl}</span>`).join('')}
+          ${filters.map(([k, lbl]) => `<span class="chip ${store.filter === k ? 'active' : ''}" data-act="filter" data-val="${k}">${lbl}</span>`).join('')}
         </div>
         ${activeSearch ? '' : `<input id="searchBox" class="search-input" value="${esc(this.search)}" placeholder="过滤路径/命令…">`}
       </div>
@@ -1764,7 +2106,7 @@ class HudView {
     if (activeSearch) {
       // Preserve focused search input while updating header rows
       const oldInput = this.doc.getElementById('searchBox');
-      bar.innerHTML = actionRow + inlineHtml + `<div class="filter-row"><div class="chips">${filters.map(([k, lbl]) => `<span class="chip ${this.filter === k ? 'active' : ''}" data-act="filter" data-val="${k}">${lbl}</span>`).join('')}</div><span id="searchSlot"></span></div>`;
+      bar.innerHTML = actionRow + inlineHtml + `<div class="filter-row"><div class="chips">${filters.map(([k, lbl]) => `<span class="chip ${store.filter === k ? 'active' : ''}" data-act="filter" data-val="${k}">${lbl}</span>`).join('')}</div><span id="searchSlot"></span></div>`;
       this.doc.getElementById('searchSlot').replaceWith(oldInput);
       oldInput.focus();
     } else {
@@ -1783,11 +2125,11 @@ class HudView {
     const filtered = store.items.filter(it => {
       if (!visibleConvSet.has(it.conv_id)) return false;
       if (curId !== '__all__' && it.conv_id !== curId) return false;
-      if (this.filter === 'write' && it.category !== 'write') return false;
-      if (this.filter === 'cmd' && it.category !== 'cmd') return false;
-      if (this.filter === 'error' && it.status !== 'error') return false;
+      if (store.filter === 'write' && it.category !== 'write') return false;
+      if (store.filter === 'cmd' && it.category !== 'cmd') return false;
+      if (store.filter === 'error' && it.status !== 'error') return false;
       if (q) {
-        const hay = `${it.title} ${it.subtitle} ${it.result_summary} ${it.tool} ${it.preview}`.toLowerCase();
+        const hay = `${it.title} ${it.subtitle} ${it.result_summary} ${it.tool} ${it.preview} ${it.target_path || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1841,9 +2183,14 @@ class HudView {
         const dur = s.status === 'running' ? '执行中…' : fmtMs(s.duration_ms);
         const sub = [s.subtitle, s.result_summary].filter(Boolean).join(' · ');
         const openAttr = this.openSteps.has(s.id) ? ' open' : '';
+        const pathActions = s.target_path ? `<div class="path-actions">
+          <button class="ghost" data-act="path-action" data-action="reveal">📂 定位</button>
+          <button class="ghost" data-act="path-action" data-action="open">📄 打开</button>
+          <button class="ghost" data-act="path-action" data-action="copy">📋 复制路径</button>
+        </div>` : '';
         const pre = s.preview ? `<pre>${esc(s.preview)}</pre>` : '';
         return `
-          <details class="step" data-id="${s.id}" data-status="${s.status}"${openAttr}>
+          <details class="step" data-id="${s.id}" data-status="${s.status}" data-path="${esc(s.target_path)}"${openAttr}>
             <summary>
               <div class="s-row1">
                 <span class="s-title">${esc(s.icon + ' ' + s.title)}</span>
@@ -1853,6 +2200,7 @@ class HudView {
                 <span>${esc(sub)}</span>
                 <span>${esc(s.time_str)} · ${esc(s.tool)}</span>
               </div>
+              ${pathActions}
             </summary>${pre}
           </details>
         `;
@@ -1896,6 +2244,65 @@ function renderAllViews() {
   }
 }
 
+function applyJob(job) {
+  const previous = store.jobs.find(entry => entry.job_id === job.job_id);
+  if (previous && jobIsActive(job) && (
+    !jobIsActive(previous) || (previous.status === 'stopping' && job.status === 'running')
+    || (previous.status === job.status && previous.elapsed_seconds > job.elapsed_seconds)
+  )) return;
+  const ordered = [...store.jobs.filter(entry => entry.job_id !== job.job_id), job].sort(sortJobs);
+  store.jobs = [...ordered.filter(jobIsActive), ...ordered.filter(entry => !jobIsActive(entry)).slice(0, 30)];
+  if (previous && jobIsActive(previous) && !jobIsActive(job)) signalCompletion(job.status === 'failed');
+  for (const view of store.views) view.renderJobs();
+}
+
+function applyState(state) {
+  const previousJobs = new Map(store.jobs.map(job => [job.job_id, job]));
+  store.jobs = state.jobs || [];
+  for (const job of store.jobs) {
+    const prior = previousJobs.get(job.job_id);
+    if (prior && jobIsActive(prior) && !jobIsActive(job)) signalCompletion(job.status === 'failed');
+  }
+  store.conversations = state.conversations || [];
+  store.items = state.items || [];
+  store.routing = state.routing || store.routing;
+}
+
+function applyCall(msg) {
+  const previous = store.items.find(x => x.id === msg.item.id);
+  if (previous) store.items[store.items.indexOf(previous)] = msg.item;
+  else store.items.push(msg.item);
+  if (msg.conversation) {
+    const index = store.conversations.findIndex(conv => conv.id === msg.conversation.id);
+    if (index < 0) store.conversations.push(msg.conversation);
+    else store.conversations[index] = msg.conversation;
+  }
+  if (msg.removed_conv_ids?.length) {
+    const removed = new Set(msg.removed_conv_ids);
+    store.conversations = store.conversations.filter(conv => !removed.has(conv.id));
+  }
+  if (msg.routing) store.routing = msg.routing;
+  trackTurn(msg.item, previous);
+  if (msg.removed_item_ids?.length) {
+    const removed = new Set(msg.removed_item_ids);
+    store.items = store.items.filter(item => {
+      if (!removed.has(item.id)) return true;
+      if (item.conv_id !== msg.conversation?.id) {
+        const stats = store.conversations.find(conv => conv.id === item.conv_id)?.stats;
+        if (stats) {
+          stats.total--;
+          if (item.category === 'write') stats.writes--;
+          if (item.category === 'cmd') stats.cmds--;
+          if (item.status === 'error') stats.errors--;
+        }
+      }
+      return false;
+    });
+  }
+  store.conversations.sort((a, b) => Number(b.pinned) - Number(a.pinned)
+    || ((a.kind === 'verify') - (b.kind === 'verify')) || (b.updated_at - a.updated_at));
+}
+
 async function openPipWindow() {
   if (!('documentPictureInPicture' in window)) {
     alert('当前浏览器不支持置顶悬浮窗，请使用 Edge 或 Chrome 打开。');
@@ -1909,10 +2316,12 @@ async function openPipWindow() {
   const styleClone = pipWin.document.createElement('style');
   styleClone.textContent = document.getElementById('hudStyles').textContent;
   pipWin.document.head.appendChild(styleClone);
+  pipWin.document.head.appendChild(document.querySelector('meta[name="hud-token"]').cloneNode());
   pipWin.document.body.innerHTML = '<div id="appRoot"></div>';
   const pipView = new HudView(pipWin.document, true);
   store.views.add(pipView);
   pipView.render();
+  updateTitles();
   pipWin.addEventListener('pagehide', () => store.views.delete(pipView));
 }
 
@@ -1920,18 +2329,18 @@ const mainView = new HudView(document, false);
 store.views.add(mainView);
 
 setInterval(() => {
-  if (store.items.some(x => x.status === 'running')) {
-    for (const v of store.views) v.renderFocusBanner();
+  const running = store.items.some(x => x.status === 'running');
+  const activeJobs = store.jobs.some(jobIsActive);
+  for (const view of store.views) {
+    if (running) view.renderFocusBanner();
+    if (activeJobs) view.renderJobTimers();
   }
 }, 200);
 
 async function bootstrap() {
   try {
     const r = await fetch('/api/state');
-    const st = await r.json();
-    store.conversations = st.conversations || [];
-    store.items = st.items || [];
-    store.routing = st.routing || store.routing;
+    applyState(await r.json());
     renderAllViews();
   } catch {}
 
@@ -1942,20 +2351,12 @@ async function bootstrap() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'state' && msg.state) {
-        store.conversations = msg.state.conversations || [];
-        store.items = msg.state.items || [];
-        store.routing = msg.state.routing || store.routing;
+        applyState(msg.state);
       } else if (msg.type === 'upsert' && msg.item) {
-        const idx = store.items.findIndex(x => x.id === msg.item.id);
-        if (idx >= 0) store.items[idx] = msg.item;
-        else store.items.push(msg.item);
-        if (msg.conversation) {
-          const cidx = store.conversations.findIndex(c => c.id === msg.conversation.id);
-          if (cidx >= 0) store.conversations[cidx] = msg.conversation;
-          else store.conversations.unshift(msg.conversation);
-          store.conversations.sort((a, b) => (a.pinned === b.pinned ? 0 : (a.pinned ? -1 : 1)) || ((a.kind === 'verify') - (b.kind === 'verify')) || (b.updated_at - a.updated_at));
-        }
-        if (msg.routing) store.routing = msg.routing;
+        applyCall(msg);
+      } else if (msg.type === 'job' && msg.job) {
+        applyJob(msg.job);
+        return;
       }
       renderAllViews();
     } catch {}
@@ -1978,157 +2379,198 @@ def _json_response(writer: asyncio.StreamWriter, data: dict[str, Any], status: s
     )
 
 
+def _loopback_host(authority: str) -> bool:
+    match = re.fullmatch(r"(127\.0\.0\.1|localhost)(?::([0-9]{1,5}))?", authority, re.IGNORECASE | re.ASCII)
+    return bool(match and (match[2] is None or 0 < int(match[2]) <= 65535))
+
+
+def _loopback_origin(origin: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+        return (
+            parsed.scheme in ("http", "https") and _loopback_host(parsed.netloc)
+            and not any((parsed.path, parsed.query, parsed.fragment))
+            and not any(ord(char) <= 32 for char in origin)
+        )
+    except ValueError:
+        return False
+
+
+async def _monitor_action(hub: ActivityHub, path: str, body: dict[str, Any]) -> dict[str, Any] | None:
+    conv_id = str(body.get("conv_id", ""))
+    if path == "/api/conversations/new":
+        title = body.get("title")
+        if title is not None and not isinstance(title, str):
+            raise ToolError("对话名称必须为文本。")
+        return {"ok": True, "conversation": hub.action_new_conversation(title=title, lock=bool(body.get("lock")))}
+    if path == "/api/conversations/routing":
+        hub.action_set_routing(
+            mode=body.get("mode"), target_conv_id=body.get("target_conv_id", "__keep__"),
+            hide_verify=body.get("hide_verify"),
+        )
+        return {"ok": True, "routing": dict(hub._routing)}
+    if path == "/api/conversations/rename":
+        return {"ok": hub.action_rename_conversation(conv_id, str(body.get("title", "")))}
+    if path == "/api/conversations/pin":
+        return {"ok": hub.action_pin_conversation(conv_id, bool(body.get("pinned", False)))}
+    if path == "/api/conversations/delete":
+        return {"ok": hub.action_delete_conversation(conv_id)}
+    if path == "/api/conversations/merge":
+        return {"ok": hub.action_merge_conversation(str(body.get("source_conv_id", "")), str(body.get("target_conv_id", "")))}
+    if path == "/api/turns/move":
+        return {"ok": hub.action_move_turn(conv_id, int(body.get("turn_index", 1)), str(body.get("target_conv_id", "")))}
+    if path == "/api/clear":
+        hub.action_clear(str(body.get("scope", "all")))
+        return {"ok": True}
+    if path == "/api/jobs/stop":
+        job_id = body.get("job_id")
+        if hub.jobs is None or not isinstance(job_id, str) or not job_id:
+            raise ToolError("请提供有效的后台任务 ID。")
+        return {"ok": True, "job": await asyncio.to_thread(hub.jobs.stop, job_id)}
+    if path == "/api/path/action":
+        try:
+            resolved = await asyncio.to_thread(hub.path_action, body.get("path"), body.get("action"))
+        except OSError as exc:
+            raise ToolError(f"无法操作此路径。{exc}") from None
+        return {"ok": True, "path": resolved}
+    return None
+
+
+async def _stream_monitor_events(hub: ActivityHub, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def send(queue: asyncio.Queue[str | None], snapshot: str) -> None:
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+            b"Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+        )
+        writer.write(snapshot.encode("utf-8"))
+        await writer.drain()
+        while True:
+            try:
+                chunk = await asyncio.wait_for(queue.get(), timeout=15)
+            except TimeoutError:
+                chunk = ": keepalive\n\n"
+            if chunk is None:
+                return
+            writer.write(chunk.encode("utf-8"))
+            await writer.drain()
+
+    async with hub.subscribe(writer.transport.abort) as queue:
+        snapshot = f"data: {json.dumps({'type': 'state', 'state': hub.full_state()}, ensure_ascii=False)}\n\n"
+        sending = asyncio.create_task(send(queue, snapshot))
+        disconnect = asyncio.create_task(reader.read(1))
+        try:
+            done, _ = await asyncio.wait((sending, disconnect), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            sending.cancel()
+            disconnect.cancel()
+            await asyncio.gather(sending, disconnect, return_exceptions=True)
+
+
 async def _handle_monitor_http(hub: ActivityHub, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
-        request_line = await asyncio.wait_for(reader.readline(), timeout=5)
-        if not request_line:
-            return
-        parts = request_line.decode("latin-1", errors="replace").strip().split(" ")
-        if len(parts) < 2:
-            return
-        method, raw_target = parts[0].upper(), parts[1]
-        path = urllib.parse.urlsplit(raw_target).path
+        headers: dict[str, str] = {}
+        duplicates: set[str] = set()
+        async with asyncio.timeout(5):
+            request_line = await reader.readline()
+            if not request_line:
+                return
+            method, raw_target, _version = request_line.decode("latin-1").split()
+            if not raw_target.startswith("/") or raw_target.startswith("//"):
+                raise ValueError("Invalid request target")
+            path = urllib.parse.urlsplit(raw_target).path
+            size = len(request_line)
+            while True:
+                line = await reader.readline()
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                size += len(line)
+                if size > 16 * 1024:
+                    raise ValueError("Request headers are too large")
+                name, value = line.decode("latin-1").rstrip("\r\n").split(":", 1)
+                name = name.casefold()
+                if name in headers:
+                    duplicates.add(name)
+                headers[name] = value.strip(" \t")
 
-        content_length = 0
-        while True:
-            hdr = await asyncio.wait_for(reader.readline(), timeout=5)
-            if not hdr or hdr in (b"\r\n", b"\n"):
-                break
-            line = hdr.decode("latin-1", errors="replace").strip()
-            if line.lower().startswith("content-length:"):
-                try:
-                    content_length = max(0, min(65536, int(line.partition(":")[2].strip())))
-                except ValueError:
-                    content_length = 0
-
-        body_json: dict[str, Any] = {}
-        if content_length > 0:
-            raw_body = await asyncio.wait_for(reader.readexactly(content_length), timeout=5)
-            try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-                if isinstance(parsed, dict):
-                    body_json = parsed
-            except (UnicodeDecodeError, ValueError):
-                pass
-
-        if method == "GET" and path == "/":
-            body = MONITOR_HTML.encode("utf-8")
+        if ("host" in duplicates or not _loopback_host(headers.get("host", ""))
+                or ("origin" in headers and ("origin" in duplicates or not _loopback_origin(headers["origin"])))):
+            _json_response(writer, {"ok": False, "error": "仅允许本机 HUD 访问。"}, "403 Forbidden")
+        elif method == "POST" and path.startswith("/api/"):
+            token = headers.get("x-hud-token", "")
+            if (duplicates & {"x-hud-token", "content-type"} or not headers.get("content-type", "").lower().startswith("application/json")
+                    or not token or not secrets.compare_digest(token.encode("utf-8"), hub.hud_token.encode("utf-8"))):
+                _json_response(writer, {"ok": False, "error": "HUD 请求的令牌或内容类型无效。"}, "403 Forbidden")
+            else:
+                size = int(headers.get("content-length", "0"))
+                if not 0 < size <= 65536 or "content-length" in duplicates or "transfer-encoding" in headers:
+                    raise ValueError("Invalid JSON request length")
+                raw_body = await asyncio.wait_for(reader.readexactly(size), timeout=5)
+                body = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("The request body must be a JSON object")
+                result = await _monitor_action(hub, path, body)
+                if result is None:
+                    _json_response(writer, {"ok": False, "error": "未知的 HUD 请求。"}, "404 Not Found")
+                else:
+                    _json_response(writer, result)
+        elif method == "GET" and path == "/":
+            body = MONITOR_HTML.replace("__HUD_TOKEN__", html.escape(hub.hud_token, quote=True)).encode("utf-8")
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                b"Cache-Control: no-store\r\nConnection: close\r\n"
-                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-                + body
+                b"Cache-Control: no-store\r\nConnection: close\r\nX-Frame-Options: DENY\r\n"
+                b"X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
             )
-            await writer.drain()
-            return
-
-        if method == "GET" and path == "/api/state":
+        elif method == "GET" and path == "/api/state":
             _json_response(writer, hub.full_state())
-            await writer.drain()
-            return
-
-        if method == "POST" and path == "/api/conversations/new":
-            conv = hub.action_new_conversation(
-                title=body_json.get("title"),
-                lock=bool(body_json.get("lock", False)),
-            )
-            _json_response(writer, {"ok": True, "conversation": conv})
-            await writer.drain()
-            return
-
-        if method == "POST" and path == "/api/conversations/routing":
-            hub.action_set_routing(
-                mode=body_json.get("mode"),
-                target_conv_id=body_json.get("target_conv_id", "__keep__"),
-                hide_verify=body_json.get("hide_verify"),
-            )
-            _json_response(writer, {"ok": True, "routing": hub.full_state()["routing"]})
-            await writer.drain()
-            return
-
-        if method == "POST" and path == "/api/conversations/rename":
-            ok = hub.action_rename_conversation(str(body_json.get("conv_id", "")), str(body_json.get("title", "")))
-            _json_response(writer, {"ok": ok})
-            await writer.drain()
-            return
-
-        if method == "POST" and path == "/api/conversations/pin":
-            ok = hub.action_pin_conversation(str(body_json.get("conv_id", "")), bool(body_json.get("pinned", False)))
-            _json_response(writer, {"ok": ok})
-            await writer.drain()
-            return
-
-        if method == "POST" and path == "/api/conversations/delete":
-            ok = hub.action_delete_conversation(str(body_json.get("conv_id", "")))
-            _json_response(writer, {"ok": ok})
-            await writer.drain()
-            return
-
-        if method == "POST" and path == "/api/conversations/merge":
-            ok = hub.action_merge_conversation(
-                str(body_json.get("source_conv_id", "")),
-                str(body_json.get("target_conv_id", "")),
-            )
-            _json_response(writer, {"ok": ok})
-            await writer.drain()
-            return
-
-        if method == "POST" and path == "/api/turns/move":
-            ok = hub.action_move_turn(
-                str(body_json.get("conv_id", "")),
-                int(body_json.get("turn_index", 1)),
-                str(body_json.get("target_conv_id", "")),
-            )
-            _json_response(writer, {"ok": ok})
-            await writer.drain()
-            return
-
-        if method == "POST" and path == "/api/clear":
-            hub.action_clear(str(body_json.get("scope", "all")))
-            _json_response(writer, {"ok": True})
-            await writer.drain()
-            return
-
-        if method == "GET" and path == "/events":
-            async with hub.subscribe() as queue:
-                writer.write(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
-                    b"Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
-                )
-                snapshot = f"data: {json.dumps({'type': 'state', 'state': hub.full_state()}, ensure_ascii=False)}\n\n"
-                writer.write(snapshot.encode("utf-8"))
-                await writer.drain()
-                while True:
-                    try:
-                        chunk = await asyncio.wait_for(queue.get(), timeout=15)
-                        writer.write(chunk.encode("utf-8"))
-                    except asyncio.TimeoutError:
-                        writer.write(b": keepalive\n\n")
-                    await writer.drain()
-            return
-
-        writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        elif method == "GET" and path == "/events":
+            await _stream_monitor_events(hub, reader, writer)
+        else:
+            _json_response(writer, {"ok": False, "error": "未知的 HUD 请求。"}, "404 Not Found")
         await writer.drain()
-    except (asyncio.TimeoutError, ConnectionError, OSError):
+    except (ToolError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+        _json_response(writer, {"ok": False, "error": str(exc)}, "400 Bad Request")
+        with suppress(OSError):
+            await writer.drain()
+    except (TimeoutError, OSError, asyncio.IncompleteReadError):
         pass
     finally:
+        writer.close()
         try:
-            writer.close()
-            await writer.wait_closed()
+            await asyncio.wait_for(writer.wait_closed(), timeout=1)
+        except TimeoutError:
+            writer.transport.abort()
         except OSError:
             pass
 
 
 @asynccontextmanager
 async def run_monitor_server(hub: ActivityHub, port: int = MONITOR_PORT):
-    server = await asyncio.start_server(
-        lambda r, w: _handle_monitor_http(hub, r, w),
-        host=MONITOR_HOST,
-        port=port,
-    )
+    clients: dict[asyncio.StreamWriter, asyncio.Task] = {}
+    closing = False
+
+    def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if closing:
+            writer.transport.abort()
+            return
+        task = asyncio.create_task(_handle_monitor_http(hub, reader, writer))
+        clients[writer] = task
+        task.add_done_callback(lambda _: clients.pop(writer, None))
+
+    server = await asyncio.start_server(accept, host=MONITOR_HOST, port=port)
     try:
         yield server
     finally:
-        hub.flush_to_disk()
+        closing = True
         server.close()
-        await server.wait_closed()
+        try:
+            active = list(clients.items())
+            for writer, task in active:
+                task.cancel()
+                writer.close()
+            await asyncio.gather(*(task for _, task in active), return_exceptions=True)
+            await server.wait_closed()
+        finally:
+            await hub.flush_pending()

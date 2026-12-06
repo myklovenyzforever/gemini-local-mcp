@@ -1,3 +1,4 @@
+import hashlib
 import ipaddress
 import json
 import re
@@ -6,9 +7,12 @@ import time
 import winreg
 import zlib
 from html.parser import HTMLParser
+from typing import Callable
 
 import httpx2
 from fastmcp.exceptions import ToolError
+
+from drive_files import ScopedFiles
 
 
 BODY_LIMIT = 512 * 1024
@@ -150,9 +154,10 @@ def _response_body(response: httpx2.Response, deadline: float) -> tuple[bytes, b
     return bytes(received), truncated
 
 
-def http_fetch(url: str, method: str, headers: dict[str, str] | None, extract_text: bool, max_chars: int, timeout_seconds: int) -> dict:
-    if not 1 <= timeout_seconds <= 120 or max_chars < 1:
-        raise ToolError("Use a positive max_chars and timeout_seconds between 1 and 120.")
+def _public_request(
+    url: str, method: str, headers: dict[str, str] | None, timeout_seconds: int,
+    receive: Callable[[httpx2.Response, httpx2.URL, float], dict],
+) -> dict:
     deadline = time.monotonic() + timeout_seconds
     custom_headers = {}
     for key, value in (headers or {}).items():
@@ -176,15 +181,17 @@ def http_fetch(url: str, method: str, headers: dict[str, str] | None, extract_te
         for address in addresses:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ToolError("The HTTP fetch timed out.")
+                raise ToolError("The HTTP request timed out.")
             # Connect to a vetted numeric address, including through a proxy. TLS still verifies the original hostname.
             pinned = current.copy_with(host=address, fragment=None)
+            response_started = False
             try:
                 with httpx2.Client(proxy=proxy, trust_env=False, follow_redirects=False, timeout=remaining) as client:
                     with client.stream(
                         method, pinned, headers=request_headers,
                         extensions={"sni_hostname": current.raw_host.decode("ascii").rstrip(".")},
                     ) as response:
+                        response_started = True
                         location = response.headers.get("location")
                         if location and response.status_code in _REDIRECTS:
                             if hop == MAX_REDIRECTS:
@@ -194,33 +201,82 @@ def http_fetch(url: str, method: str, headers: dict[str, str] | None, extract_te
                             redirect = str(current.join(location))
                             break
 
-                        content_type = response.headers.get("content-type", "")
-                        body, truncated = _response_body(response, deadline) if method == "GET" else (b"", False)
-                        try:
-                            content = body.decode(response.encoding or "utf-8", errors="replace")
-                        except LookupError:
-                            content = body.decode("utf-8", errors="replace")
-                        title = ""
-                        if extract_text and "html" in content_type.casefold():
-                            parser = _ReadableHTML()
-                            parser.feed(content)
-                            parser.close()
-                            title, content = parser.result()
-                        elif "json" in content_type.casefold() and not truncated:
-                            try:
-                                content = json.dumps(json.loads(content), ensure_ascii=False, indent=2)
-                            except (ValueError, RecursionError):
-                                pass
-                        return {
-                            "status_code": response.status_code, "final_url": str(current), "content_type": content_type,
-                            "title": title[:512], "content": content[:max_chars],
-                            "truncated": truncated or len(content) > max_chars,
-                        }
-            except (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.ProxyError):
-                continue
+                        return receive(response, current, deadline)
             except (httpx2.HTTPError, httpx2.InvalidURL, ValueError) as exc:
+                if not response_started and isinstance(exc, (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.ProxyError)):
+                    continue
                 raise ToolError(f"The public HTTP request failed: {type(exc).__name__}.") from None
         if redirect is None:
             raise ToolError("Could not connect to a validated public address.")
         url = redirect
     raise ToolError("The public URL exceeded 5 redirects.")
+
+
+def http_fetch(url: str, method: str, headers: dict[str, str] | None, extract_text: bool, max_chars: int, timeout_seconds: int) -> dict:
+    if not 1 <= timeout_seconds <= 120 or max_chars < 1:
+        raise ToolError("Use a positive max_chars and timeout_seconds between 1 and 120.")
+
+    def receive(response: httpx2.Response, current: httpx2.URL, deadline: float) -> dict:
+        content_type = response.headers.get("content-type", "")
+        body, truncated = _response_body(response, deadline) if method == "GET" else (b"", False)
+        try:
+            content = body.decode(response.encoding or "utf-8", errors="replace")
+        except LookupError:
+            content = body.decode("utf-8", errors="replace")
+        title = ""
+        if extract_text and "html" in content_type.casefold():
+            parser = _ReadableHTML()
+            parser.feed(content)
+            parser.close()
+            title, content = parser.result()
+        elif "json" in content_type.casefold() and not truncated:
+            try:
+                content = json.dumps(json.loads(content), ensure_ascii=False, indent=2)
+            except (ValueError, RecursionError):
+                pass
+        return {
+            "status_code": response.status_code, "final_url": str(current), "content_type": content_type,
+            "title": title[:512], "content": content[:max_chars],
+            "truncated": truncated or len(content) > max_chars,
+        }
+
+    return _public_request(url, method, headers, timeout_seconds, receive)
+
+
+def http_download(
+    files: ScopedFiles, url: str, destination_path: str, overwrite: bool = False, max_mb: int = 50,
+    timeout_seconds: int = 60, headers: dict[str, str] | None = None,
+) -> dict:
+    if not 1 <= max_mb <= 200 or not 1 <= timeout_seconds <= 120:
+        raise ToolError("Use max_mb between 1 and 200 and timeout_seconds between 1 and 120.")
+    limit = max_mb * 1024 * 1024
+
+    with files.staged_file(destination_path, overwrite=overwrite) as (destination, output):
+        def receive(response: httpx2.Response, current: httpx2.URL, deadline: float) -> dict:
+            if not response.is_success:
+                raise ToolError(f"The server returned HTTP {response.status_code}; the file was not downloaded.")
+            if response.headers.get("content-encoding", "identity").strip().casefold() not in ("", "identity"):
+                raise ToolError("The server ignored the requested identity HTTP content encoding.")
+            length = response.headers.get("content-length")
+            if length and length.isascii() and length.isdecimal() and int(length) > limit:
+                raise ToolError(f"The download exceeds the {max_mb} MiB limit.")
+
+            digest = hashlib.sha256()
+            written = 0
+            for chunk in response.iter_raw(chunk_size=64 * 1024):
+                if time.monotonic() >= deadline:
+                    raise ToolError("The HTTP download timed out.")
+                written += len(chunk)
+                if written > limit:
+                    raise ToolError(f"The download exceeds the {max_mb} MiB limit.")
+                output.write(chunk)
+                digest.update(chunk)
+            if time.monotonic() >= deadline:
+                raise ToolError("The HTTP download timed out.")
+            return {
+                "path": files.display_path(destination), "bytes_written": written, "sha256": digest.hexdigest(),
+                "content_type": response.headers.get("content-type", ""), "final_url": str(current),
+            }
+
+        result = _public_request(url, "GET", headers, timeout_seconds, receive)
+    return result

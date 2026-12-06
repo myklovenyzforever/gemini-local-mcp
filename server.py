@@ -3,15 +3,19 @@ import asyncio
 import hashlib
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 import winreg
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
@@ -20,11 +24,12 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import JWTVerifier, StaticTokenVerifier
 from key_value.aio.stores.filetree import FileTreeStore
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
+from pywintypes import error as WindowsJobError
 
 from activity_monitor import ActivityHub, ActivityMonitorMiddleware, run_monitor_server
 from connected_app_oauth import ConnectedAppOAuthProxy, GOOGLE_RELAY_HOSTS
-from drive_files import ScopedFiles, list_mounted_drives
-from power_jobs import shell_command
+from drive_files import ScopedFiles
+from power_jobs import BackgroundJobManager, launch_shell
 from power_tools import register_power_tools
 from settings import BASE, config_port, load_config, public_origin
 
@@ -55,27 +60,30 @@ class ScopeConfig:
         if data.get("mode") == "all_drives" or data.get("all_drives") is True:
             excluded.append(BASE)
             default_candidate = _scope_path(data.get("default_root", "C:/"))
-            if default_candidate.exists():
-                default_root = default_candidate.resolve(strict=True)
-            else:
-                mounted = list_mounted_drives()
-                if not mounted:
-                    raise ValueError("No mounted Windows drives found.")
-                default_root = mounted[0]
+            default_root = default_candidate.resolve(strict=True) if default_candidate.is_dir() else default_candidate
             return cls(default_root=default_root, all_drives=True, excluded_paths=tuple(excluded))
 
         if "roots" in data:
             raw_roots = data["roots"]
             if not isinstance(raw_roots, list) or not raw_roots:
                 raise ValueError("roots must be a non-empty list of paths.")
-            roots = tuple(_scope_path(item).resolve(strict=True) for item in raw_roots)
+            candidates = [_scope_path(item) for item in raw_roots]
+            resolved = {root: root.resolve(strict=True) for root in candidates if root.is_dir()}
+            if not resolved:
+                raise ValueError("At least one authorized root must be an accessible directory.")
+            roots = tuple(resolved.get(root, root) for root in candidates)
             for root in roots:
                 if BASE.is_relative_to(root) and BASE != root:
                     excluded.append(BASE)
                 elif root.is_relative_to(BASE) and root != PILOT:
                     raise ValueError("Authorized directory must not point inside the MCP credentials directory.")
             default_raw = data.get("default_root")
-            default_root = _scope_path(default_raw).resolve(strict=True) if default_raw else roots[0]
+            if default_raw:
+                default_root = _scope_path(default_raw)
+                if default_root.is_dir():
+                    default_root = default_root.resolve(strict=True)
+            else:
+                default_root = next(iter(resolved.values()))
             return cls(default_root=default_root, roots=roots, excluded_paths=tuple(excluded))
 
         root = _scope_path(data["root"]).resolve(strict=True)
@@ -118,6 +126,7 @@ def build_server_instructions(scope: ScopeConfig) -> str:
             "You have dynamic access to all mounted local Windows drives, including newly attached drives, "
             f"with default working drive `{scope.default_root}`. "
             "Call `list_directory()` with an empty path to discover all currently mounted drives. "
+            "If the default root is offline, use an explicit path on a mounted drive. "
             f"User convenience paths on this PC: Desktop is `{desktop}`, Documents is `{documents}`. "
             "Protected system/credential paths (such as `C:\\Windows`, `Program Files`, `.ssh`, browser `User Data`, "
             "and the MCP runtime directory `GeminiLocalMcp`) are blocked by design."
@@ -144,11 +153,14 @@ def build_server_instructions(scope: ScopeConfig) -> str:
         "and bundle multi-file changes into ONE `apply_edits` call instead of calling `write_text` repeatedly.\n"
         "3. Verify changes with `run_command` (PowerShell/cmd, pass explicit `cwd` inside the project folder) "
         "to run tests, linters, builds, git status/diff, or scripts before reporting completion.\n"
-        "4. Use read_document for Office files and PDFs, and view_image, capture_screen or read_clipboard for vision. "
+        "4. Use read_document for Office files and PDFs, and write_document to create Word documents or Excel workbooks. "
+        "Use view_image with crop_box=[x, y, width, height] to inspect an image region in original pixels before scaling. "
+        "Use capture_screen or read_clipboard for other vision inputs. "
         "Use write_clipboard to copy text. Compare revisions with git_status_diff and compare_files. "
         "Use inspect_archive and manage_archive for bundles, and query_sqlite for read-only data inspection.\n"
         "5. Start or stop long commands with background_job_control and check them with background_job_status. "
         "Use system_diagnostics and inspect_processes_ports for local troubleshooting, http_fetch for public web content, "
+        "http_download to save public files to an authorized path, "
         "and memory_read and memory_write for reusable notes.\n"
         "6. Respect safety boundaries: `recycle_path` moves files to the Windows Recycle Bin; NTFS symlinks/junctions "
         "and protected system/credential paths are blocked."
@@ -166,17 +178,20 @@ def configured_root() -> Path:
     return configured_scope().default_root
 
 
-def _kill_process_tree(pid: int) -> None:
-    try:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    except OSError:
-        pass
+@dataclass
+class _CommandOutput:
+    limit: int
+    data: bytearray = field(default_factory=bytearray)
+    truncated: bool = False
+
+    def drain(self, stream: BinaryIO) -> None:
+        with stream:
+            while chunk := stream.read1(8192):
+                remaining = self.limit - len(self.data)
+                if remaining:
+                    self.data.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    self.truncated = True
 
 
 def create_server(
@@ -185,16 +200,20 @@ def create_server(
     *,
     activity_hub: ActivityHub | None = None,
     storage_dir: Path | None = None,
+    jobs: BackgroundJobManager | None = None,
 ) -> FastMCP:
     scope = root if isinstance(root, ScopeConfig) else ScopeConfig(default_root=root, all_drives=False, roots=(root,))
     mw = [ActivityMonitorMiddleware(activity_hub)] if activity_hub is not None else None
 
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
+        if activity_hub is not None:
+            activity_hub.attach_job_manager(job_manager, asyncio.get_running_loop())
         try:
             yield
         finally:
-            await asyncio.to_thread(job_manager.shutdown)
+            if jobs is None:
+                await asyncio.to_thread(job_manager.shutdown)
 
     mcp = FastMCP("Windows local MCP", instructions=build_server_instructions(scope), auth=auth, middleware=mw, lifespan=lifespan)
     excluded = [*scope.excluded_paths, PRIVATE]
@@ -206,7 +225,9 @@ def create_server(
         roots=list(scope.roots) if scope.roots else None,
         excluded_paths=excluded,
     )
-    job_manager = register_power_tools(mcp, files, storage_dir=storage_dir)
+    job_manager = register_power_tools(mcp, files, storage_dir=storage_dir, jobs=jobs)
+    if activity_hub is not None:
+        activity_hub.attach_files(files)
 
     for tool in (
         files.list_directory,
@@ -294,48 +315,50 @@ def create_server(
         work_dir = files.resolve(cwd, allow_root=True)
         files.checked_directory(work_dir)
 
-        env = os.environ.copy()
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-
-        args = shell_command(command, shell)
-
         started = time.monotonic()
-        proc = subprocess.Popen(
-            args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=work_dir,
-            env=env,
-            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
-        )
+        deadline = started + timeout_sec
+        try:
+            proc, job_handle = launch_shell(command, work_dir, shell)
+        except (OSError, WindowsJobError) as exc:
+            raise ToolError(f"Could not start the Windows command: {exc}") from None
+        stdout = _CommandOutput(MAX_CMD_STDOUT_BYTES)
+        stderr = _CommandOutput(MAX_CMD_STDERR_BYTES)
+        readers = []
         timed_out = False
         try:
-            raw_out, raw_err = proc.communicate(timeout=timeout_sec)
-            exit_code = proc.returncode
+            for output, stream in ((stdout, proc.stdout), (stderr, proc.stderr)):
+                reader = threading.Thread(target=output.drain, args=(stream,), daemon=True)
+                reader.start()
+                readers.append(reader)
+            exit_code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            for reader in readers:
+                reader.join(max(0, deadline - time.monotonic()))
+            if any(reader.is_alive() for reader in readers):
+                timed_out = True
+                exit_code = -1
         except subprocess.TimeoutExpired:
             timed_out = True
-            _kill_process_tree(proc.pid)
-            try:
-                raw_out, raw_err = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                raw_out, raw_err = b"", b""
             exit_code = -1
+        finally:
+            # Closing the job terminates descendants that still own inherited pipe handles.
+            job_handle.Close()
+            cleanup_deadline = time.monotonic() + 5
+            proc.wait(timeout=max(0, cleanup_deadline - time.monotonic()))
+            for reader in readers:
+                reader.join(max(0, cleanup_deadline - time.monotonic()))
+            if any(reader.is_alive() for reader in readers):
+                raise ToolError("The Windows command's output pipes did not close.")
 
         duration_ms = int((time.monotonic() - started) * 1000)
-        stdout_truncated = len(raw_out) > MAX_CMD_STDOUT_BYTES
-        stderr_truncated = len(raw_err) > MAX_CMD_STDERR_BYTES
         return {
             "exit_code": exit_code,
             "cwd": str(work_dir),
             "duration_ms": duration_ms,
             "timed_out": timed_out,
-            "stdout": raw_out[:MAX_CMD_STDOUT_BYTES].decode("utf-8", errors="replace").strip(),
-            "stderr": raw_err[:MAX_CMD_STDERR_BYTES].decode("utf-8", errors="replace").strip(),
-            "stdout_truncated": stdout_truncated,
-            "stderr_truncated": stderr_truncated,
+            "stdout": stdout.data.decode("utf-8", errors="replace").strip(),
+            "stderr": stderr.data.decode("utf-8", errors="replace").strip(),
+            "stdout_truncated": stdout.truncated,
+            "stderr_truncated": stderr.truncated,
         }
 
     return mcp
@@ -414,6 +437,30 @@ def production_auth(public_url: str, *, identity_port: int | None = None) -> Con
     )
 
 
+def _load_hud_token() -> str:
+    token_path = PRIVATE / "hud.token"
+    if not token_path.exists():
+        PRIVATE.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=PRIVATE, prefix=".hud-token-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(secrets.token_urlsafe(24) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                temporary.rename(token_path)
+            except FileExistsError:
+                pass  # Another process published its token first.
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    token = token_path.read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,}", token):
+        raise ValueError("The HUD token in the private runtime directory is invalid.")
+    return token
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     choices = parser.add_mutually_exclusive_group()
@@ -440,19 +487,23 @@ def main() -> None:
             monitor_port = config_port(config, "monitor_port") if args.monitor_port is None else args.monitor_port
             scope = configured_scope()
             auth = production_auth(origin, identity_port=identity_port)
+            hud_token = _load_hud_token()
         except (ValueError, OSError, KeyError, TypeError) as error:
             parser.error(str(error))
         hosts = [urlsplit(origin).hostname, f"127.0.0.1:{port}", f"localhost:{port}"]
         hub = ActivityHub(
             storage_path=PRIVATE / "activity-history.json",
             gemini_client_id=auth.gemini_client_id,
+            hud_token=hud_token,
         )
 
-    app_server = create_server(auth, scope, activity_hub=hub, storage_dir=None if args.local_test else PRIVATE)
-
     async def serve() -> None:
-        if monitor_port:
-            async with run_monitor_server(hub, monitor_port):
+        jobs = BackgroundJobManager()
+        try:
+            app_server = create_server(
+                auth, scope, activity_hub=hub, storage_dir=None if args.local_test else PRIVATE, jobs=jobs,
+            )
+            async with (run_monitor_server(hub, monitor_port) if monitor_port else nullcontext()):
                 await app_server.run_http_async(
                     host="127.0.0.1",
                     port=port,
@@ -463,19 +514,16 @@ def main() -> None:
                     uvicorn_config={"access_log": False, "proxy_headers": False},
                     show_banner=False,
                 )
-        else:
-            await app_server.run_http_async(
-                host="127.0.0.1",
-                port=port,
-                path="/mcp",
-                json_response=True,
-                stateless_http=True,
-                allowed_hosts=hosts,
-                uvicorn_config={"access_log": False, "proxy_headers": False},
-                show_banner=False,
-            )
+        finally:
+            try:
+                await asyncio.to_thread(jobs.shutdown)
+            finally:
+                await hub.flush_pending()
 
-    asyncio.run(serve())
+    try:
+        asyncio.run(serve())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
 
 
 if __name__ == "__main__":

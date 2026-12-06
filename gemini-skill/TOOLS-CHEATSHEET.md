@@ -1,4 +1,4 @@
-# Gemini Local MCP · 36 项全栈工具参数速查表
+# Gemini Local MCP · 38 项全栈工具参数速查表
 
 ## 一、代码、文件与 Git 只读探索（11 项，`readOnlyHint: true`）
 - `list_directory(path="", offset=0, limit=100)`：列出目录内容；全盘模式下 `path=""` 返回所有已挂载盘符。
@@ -10,15 +10,18 @@
 - `read_text(path, start_line=None, end_line=None, with_line_numbers=False)`：读取 UTF-8 文本或按 1-based 行号切片读取。
 - `read_files_batch(requests=[{"path": "...", "start_line": 1, "end_line": 120, "with_line_numbers": True}])`：单次并行读取最多 12 个文件片段。
 - `read_file_chunk(path, offset=0, length=49152)`：按 Base64 分块读取二进制或超大文件。
-- `compare_files(left_path, right_path, context_lines=3)`：对比两个文件（SHA-256 + unified diff）或递归对比两个目录差异。
+- `compare_files(left_path, right_path, context_lines=3, max_files=5000)`：对比两个文件（SHA-256 + unified diff）或递归对比两个目录差异。
 - `git_status_diff(repo_path="", include_diff=True, staged=False, target_path=None, log_count=8)`：免确认弹窗只读查看 Git 分支状态、最近提交与差异。
 
-## 二、Office / PDF 文档直读与只读数据库（2 项，`readOnlyHint: true`）
-- `read_document(path, sheet=None, start_page=1, end_page=15, start_row=1, max_rows=100)`：原生解析 `.docx`（段落/标题/Markdown 表格/批注/`word/media/*` 插图清单）、`.xlsx/.csv/.tsv`（工作表列表与表格切片）、`.pptx`（幻灯片正文/表格/备注/`ppt/media/*`）及 `.pdf`（书签与分页正文）。
-- `query_sqlite(db_path, sql=None, params=None, max_rows=100)`：严格只读模式查看 SQLite 表结构（省略 `sql` 时）或执行参数化 `SELECT` 查询。
+## 二、Office / PDF 原生读写与只读数据库（3 项）
+- `read_document(path, sheet=None, start_page=1, end_page=15, start_row=1, max_rows=100)`（只读）：原生解析 `.docx`（段落/标题/Markdown 表格/批注/`word/media/*` 插图清单）、`.xlsx/.csv/.tsv`（工作表列表与表格切片）、`.pptx`（幻灯片正文/表格/备注/`ppt/media/*`）及 `.pdf`（书签与分页正文）。
+- `write_document(path, title="", blocks=None, sheets=None, overwrite=False)`：零额外依赖直接生成标准 `.docx` 或 `.xlsx`：
+  - 写 `.docx` 时传 `title` 与 `blocks`（支持 `{"type": "heading", "level": 1..3, "text": "..."}`、`{"type": "paragraph"|"bullet", "text": "..."}`、`{"type": "table", "rows": [[...], ...]}`、`{"type": "image", "path": "...", "width_inches": 5.5, "caption": "..."}`）；
+  - 写 `.xlsx` 时传 `sheets=[{"name": "Sheet1", "headers": [...], "rows": [[..., "=SUM(B2:B10)"]], "freeze_header": True, "auto_filter": True}]`。
+- `query_sqlite(db_path, sql=None, params=None, max_rows=100)`（只读）：严格只读模式查看 SQLite 表结构（省略 `sql` 时）或执行参数化 `SELECT` 查询。
 
 ## 三、多模态视觉看图、屏幕截图与剪贴板（4 项）
-- `view_image(path, archive_member=None, max_dimension=2048)`（只读）：直接把本地图片（`.png/.jpg/.webp/.gif/.bmp`）或 `.docx/.pptx/.zip` 内嵌图片（如 `archive_member="word/media/image1.png"`）作为原生视觉图像传给 Gemini 查看。
+- `view_image(path, archive_member=None, max_dimension=2048, crop_box=None)`（只读）：直接把本地图片（`.png/.jpg/.webp/.gif/.bmp`）或 `.docx/.pptx/.zip` 内嵌图片（如 `archive_member="word/media/image1.png"`）作为原生视觉图像传给 Gemini 查看；可选 `crop_box=[x, y, width, height]` 先按原图像素裁剪局部子图再缩放。
 - `capture_screen(monitor=1, window_title=None, max_dimension=1920)`（只读）：截取主屏（`1`）、副屏（`2`）、全桌面（`0`）或按标题匹配指定软件窗口并直接回传图像。
 - `read_clipboard(include_image=True)`（只读）：读取系统剪贴板中的文本、复制的文件路径列表或刚截好的截图（`Win+Shift+S`）。
 - `write_clipboard(text)`：将文本（上限 512 KiB）直接写入 Windows 剪贴板。
@@ -43,7 +46,8 @@
 - `system_diagnostics()`（只读）：查看 Windows 版本、CPU、内存占用、各盘剩余空间、显示器分辨率与本地开发工具版本。
 - `inspect_processes_ports(mode="ports"|"processes"|"both", port=None, name_filter=None, limit=40)`（只读）：排查本地监听端口占用与高内存进程。
 
-## 六、安全网页抓取与跨对话持久记忆（3 项）
+## 六、安全网页抓取、流式下载与跨对话持久记忆（4 项）
 - `http_fetch(url, method="GET"|"HEAD", headers=None, extract_text=True, max_chars=24000, timeout_seconds=20)`（只读）：自动走系统代理抓取公网网页正文或 JSON 接口（严格拦截本机与内网地址）。
+- `http_download(url, destination_path, overwrite=False, max_mb=50, timeout_seconds=60, headers=None)`：自动走系统代理、逐跳校验公网 IP 流式下载公开文件（1～200 MiB，如论文 PDF、补充材料或数据集）到授权目录并返回 SHA-256。
 - `memory_read(query=None, tag=None, key=None)`（只读）：按关键词、标签或键名检索跨对话持久保存的本机记忆笔记。
 - `memory_write(action="upsert"|"delete", key, content="", tags=None)`：新增、更新或删除跨对话本机记忆笔记。

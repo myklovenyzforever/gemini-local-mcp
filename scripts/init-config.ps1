@@ -1,42 +1,170 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [string]$PublicUrl = 'https://mcp.example.com',
-    [switch]$AllDrives
+    [string]$PublicUrl,
+    [switch]$AllDrives,
+    [switch]$BootstrapIdentity,
+    [string]$OwnerUsername = 'owner',
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'settings.ps1')
 
+function New-RandomBase64Url([int]$ByteCount) {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $bytes = New-Object byte[] $ByteCount
+        $rng.GetBytes($bytes)
+        return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    } finally {
+        $rng.Dispose()
+    }
+}
+
+function New-RandomUuid {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $bytes = New-Object byte[] 16
+        $rng.GetBytes($bytes)
+        $bytes[6] = [byte]((([int]$bytes[6] -band 0x0f) -bor 0x40))
+        $bytes[8] = [byte]((([int]$bytes[8] -band 0x3f) -bor 0x80))
+        return [Guid]::new([byte[]]$bytes).ToString('D')
+    } finally {
+        $rng.Dispose()
+    }
+}
+
 $configPath = Join-Path $project 'config.json'
 $scopePath = Join-Path $project 'file-scope.json'
+$private = Join-Path $project '.private'
+$identityPath = Join-Path $private 'identity-client.json'
+$ownerLoginPath = Join-Path $private 'owner-login.txt'
+$realmPath = Join-Path $private 'gemini-realm.json'
+$templatePath = Join-Path $PSScriptRoot 'keycloak-realm-gemini.template.json'
+$configExists = Test-Path -LiteralPath $configPath -PathType Leaf
+$identityExists = Test-Path -LiteralPath $identityPath -PathType Leaf
+$publicUrlSupplied = $PSBoundParameters.ContainsKey('PublicUrl')
 $config = Get-ProjectConfig $project
 
-if ($PSBoundParameters.ContainsKey('PublicUrl') -or -not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+if (-not $publicUrlSupplied) {
+    if (-not $configExists) {
+        Write-Warning 'config.json has not been initialized; no placeholder URL was written.'
+        Write-Output "Run: $initConfigCommand -BootstrapIdentity"
+        return
+    }
+    $PublicUrl = ([string]$config.public_url).Trim()
+    if (-not (Test-PublicOrigin $PublicUrl)) {
+        Write-Warning 'The existing public_url is not a valid HTTPS origin.'
+        Write-Output "Run: $initConfigCommand -BootstrapIdentity"
+        return
+    }
+    Write-Output 'Using the existing public_url from config.json.'
+} else {
     $PublicUrl = $PublicUrl.Trim()
+    while ($PublicUrl.EndsWith('/')) { $PublicUrl = $PublicUrl.Substring(0, $PublicUrl.Length - 1) }
     if (-not (Test-PublicOrigin $PublicUrl)) {
         throw 'Enter an HTTPS origin hostname without a path or port.'
     }
     $config.public_url = $PublicUrl
-    $json = $config | ConvertTo-Json -Depth 10
-    [IO.File]::WriteAllText($configPath, $json + [Environment]::NewLine)
+    $json = $config | ConvertTo-Json -Depth 20
+    Write-Utf8NoBom $configPath ($json + [Environment]::NewLine)
     Write-Output 'Saved config.json.'
 }
 
-if ($AllDrives -or -not (Test-Path -LiteralPath $scopePath -PathType Leaf)) {
+$OwnerUsername = $OwnerUsername.Trim()
+if (-not $OwnerUsername -or $OwnerUsername.Length -gt 128 -or $OwnerUsername -match '[\r\n]') {
+    throw 'OwnerUsername must be a non-empty single-line value of at most 128 characters.'
+}
+
+if ($AllDrives -or $Force -or -not (Test-Path -LiteralPath $scopePath -PathType Leaf)) {
+    if (Test-Path -LiteralPath $scopePath -PathType Leaf) {
+        Copy-Item -LiteralPath $scopePath -Destination ($scopePath + '.bak') -Force
+        Write-Output 'Backed up file-scope.json to file-scope.json.bak.'
+    }
     $scopeTemplate = if ($AllDrives) { 'file-scope.all-drives.example.json' } else { 'file-scope.example.json' }
-    Copy-Item -LiteralPath (Join-Path $project $scopeTemplate) -Destination $scopePath
+    Copy-Item -LiteralPath (Join-Path $project $scopeTemplate) -Destination $scopePath -Force
     Write-Output "Created file-scope.json from $scopeTemplate."
 }
 
-$private = Join-Path $project '.private'
 New-Item -ItemType Directory -Path $private -Force | Out-Null
-
-if (-not $config.public_url -or $config.public_url -eq $examplePublicUrl) {
-    Write-Output "Set your public HTTPS origin by running $initConfigCommand."
+$shouldBootstrapIdentity = $BootstrapIdentity -or $publicUrlSupplied
+if (-not $shouldBootstrapIdentity) {
+    Write-Output 'Identity files were left unchanged. Use -BootstrapIdentity to create or update them.'
+    Write-Output 'For the tunnel service, place cloudflared.exe in bin\ and save the token in .private\tunnel.token.'
+    Write-Output 'Run .\manage.ps1 -Action start when the services are configured.'
+    return
 }
-Write-Output 'Create .venv and install the dependencies from requirements.txt.'
-Write-Output 'Place Keycloak under bin\keycloak* and provide Java in bin\jdk*, JAVA_HOME, or PATH.'
-Write-Output 'Set up the gemini realm with the public /auth/callback URL and save the client credentials in .private\identity-client.json.'
+
+$existingClient = $null
+if ($identityExists) {
+    $existingClient = Get-Content -Raw -Encoding UTF8 -LiteralPath $identityPath | ConvertFrom-Json
+    if ($existingClient -isnot [pscustomobject]) { throw 'identity-client.json must contain a JSON object.' }
+}
+
+$existingPassword = $null
+if (Test-Path -LiteralPath $realmPath -PathType Leaf) {
+    try {
+        $existingRealm = Get-Content -Raw -Encoding UTF8 -LiteralPath $realmPath | ConvertFrom-Json
+        $existingUser = @($existingRealm.users)[0]
+        $existingCredential = @($existingUser.credentials)[0]
+        $existingPassword = [string]$existingCredential.value
+    } catch {
+        if (-not $Force) { throw 'The existing realm file is invalid. Re-run with -Force to regenerate identity credentials.' }
+    }
+} elseif (Test-Path -LiteralPath $ownerLoginPath -PathType Leaf) {
+    $loginText = Get-Content -Raw -Encoding UTF8 -LiteralPath $ownerLoginPath
+    $passwordMatch = [regex]::Match($loginText, '(?m)^Password:\s*(.*?)\s*$')
+    if ($passwordMatch.Success) { $existingPassword = $passwordMatch.Groups[1].Value }
+}
+
+$resetCredentials = $Force -or -not $identityExists
+$clientSecret = if ($resetCredentials) { New-RandomBase64Url 32 } else { [string]$existingClient.client_secret }
+$ownerSubject = if ($resetCredentials) { New-RandomUuid } else { [string]$existingClient.owner_subject }
+$ownerPassword = if ($resetCredentials) { New-RandomBase64Url 18 } else { $existingPassword }
+if (-not $clientSecret) { throw 'The existing client_secret is missing. Re-run with -Force to regenerate it.' }
+if (-not $ownerSubject) { throw 'The existing owner_subject is missing. Re-run with -Force to regenerate it.' }
+if (-not $ownerPassword) { throw 'The existing owner password could not be preserved. Re-run with -Force to regenerate it.' }
+
+$identity = [pscustomobject]@{
+    client_id     = 'gemini-mcp-gateway'
+    client_secret = $clientSecret
+    owner_subject = $ownerSubject
+    redirect_uri  = "$PublicUrl/auth/callback"
+}
+$realm = Get-Content -Raw -Encoding UTF8 -LiteralPath $templatePath | ConvertFrom-Json
+$client = @($realm.clients | Where-Object { $_.clientId -eq 'gemini-mcp-gateway' })[0]
+$user = @($realm.users)[0]
+$credential = @($user.credentials)[0]
+if (-not $client -or -not $user -or -not $credential) { throw 'The Keycloak realm template is incomplete.' }
+$client.secret = $clientSecret
+$client.rootUrl = $PublicUrl
+$client.baseUrl = $PublicUrl
+$client.redirectUris = @("$PublicUrl/auth/callback")
+$client.webOrigins = @($PublicUrl)
+$user.id = $ownerSubject
+$user.username = $OwnerUsername
+$credential.value = $ownerPassword
+$credential.temporary = $false
+
+Write-Utf8NoBom $identityPath (($identity | ConvertTo-Json -Depth 10) + [Environment]::NewLine)
+Write-Utf8NoBom $ownerLoginPath ("Username: $OwnerUsername" + [Environment]::NewLine + "Password: $ownerPassword" + [Environment]::NewLine)
+Write-Utf8NoBom $realmPath (($realm | ConvertTo-Json -Depth 30) + [Environment]::NewLine)
+
+$keycloak = Find-BundledExecutable $project 'keycloak*' 'bin\kc.bat'
+if ($keycloak) {
+    $keycloakRoot = $keycloak.Directory.Parent.FullName
+    $importDirectory = Join-Path $keycloakRoot 'data\import'
+    New-Item -ItemType Directory -Path $importDirectory -Force | Out-Null
+    Copy-Item -LiteralPath $realmPath -Destination (Join-Path $importDirectory 'gemini-realm.json') -Force
+    Write-Output 'Synced .private\gemini-realm.json to the bundled Keycloak import directory.'
+}
+
+if ($resetCredentials) {
+    Write-Output 'Created identity bootstrap files and generated new credentials.'
+} else {
+    Write-Output 'Updated identity redirect and realm files while preserving existing credentials.'
+}
+Write-Output 'Owner login details are stored only in .private\owner-login.txt.'
 Write-Output 'For the tunnel service, place cloudflared.exe in bin\ and save the token in .private\tunnel.token.'
 Write-Output 'Run .\manage.ps1 -Action start when the services are configured.'

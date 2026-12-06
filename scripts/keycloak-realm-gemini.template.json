@@ -1,0 +1,70 @@
+{
+  "realm": "gemini",
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "verifyEmail": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "bruteForceProtected": true,
+  "failureFactor": 30,
+  "defaultSignatureAlgorithm": "RS256",
+  "requiredActions": [],
+  "clients": [
+    {
+      "id": "gemini-mcp-gateway",
+      "clientId": "gemini-mcp-gateway",
+      "name": "Gemini MCP Gateway",
+      "description": "Confidential OAuth 2.1 gateway client with PKCE enforced.",
+      "type": "confidential",
+      "rootUrl": "__PUBLIC_URL__",
+      "baseUrl": "__PUBLIC_URL__",
+      "surrogateAuthRequired": false,
+      "enabled": true,
+      "alwaysDisplayInConsole": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "__CLIENT_SECRET__",
+      "redirectUris": [
+        "__PUBLIC_URL__/auth/callback"
+      ],
+      "webOrigins": [
+        "__PUBLIC_URL__"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "use.refresh.tokens": "true",
+        "use.refresh.tokens.client.credentials": "false",
+        "oauth2.device.authorization.grant.enabled": "false"
+      },
+      "protocol": "openid-connect",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "publicClient": false,
+      "bearerOnly": false,
+      "consentRequired": false,
+      "frontchannelLogout": false,
+      "fullScopeAllowed": true
+    }
+  ],
+  "users": [
+    {
+      "id": "__OWNER_SUBJECT__",
+      "username": "__OWNER_USERNAME__",
+      "enabled": true,
+      "emailVerified": false,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "__OWNER_PASSWORD__",
+          "temporary": false
+        }
+      ]
+    }
+  ],
+  "roles": {
+    "realm": []
+  }
+}

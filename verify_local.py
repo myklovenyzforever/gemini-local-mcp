@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -13,13 +14,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 import zlib
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
 import httpx2
 import win32api
@@ -31,20 +34,21 @@ from fastmcp.exceptions import ToolError
 import power_documents
 import power_http
 import power_windows
-from activity_monitor import SYSTEM_VERIFY_CONV_ID, ActivityHub, ActivityMonitorMiddleware
+import server as local_mcp
+from activity_monitor import SYSTEM_VERIFY_CONV_ID, ActivityHub, ActivityMonitorMiddleware, run_monitor_server
 from drive_files import REPARSE, ScopedFiles, list_mounted_drives
 from power_files import archive_member_parts, find_git
 from power_jobs import BackgroundJobManager
 from power_tools import _AgentMemory
-from server import BASE, ScopeConfig, create_server
+from server import BASE, MAX_CMD_STDERR_BYTES, MAX_CMD_STDOUT_BYTES, ScopeConfig, _load_hud_token, create_server
 
 
 URL = "http://127.0.0.1:17659/mcp"
 HEADERS = {"Accept": "application/json, text/event-stream"}
 POWER_TOOLS = {
-    "read_document", "view_image", "capture_screen", "read_clipboard", "write_clipboard", "compare_files",
+    "read_document", "write_document", "view_image", "capture_screen", "read_clipboard", "write_clipboard", "compare_files",
     "git_status_diff", "inspect_archive", "manage_archive", "query_sqlite", "background_job_control",
-    "background_job_status", "system_diagnostics", "inspect_processes_ports", "http_fetch", "memory_read", "memory_write",
+    "background_job_status", "system_diagnostics", "inspect_processes_ports", "http_fetch", "http_download", "memory_read", "memory_write",
 }
 
 
@@ -249,13 +253,13 @@ def verify_conversation_engine():
         print("V2 history migration passed for workspace grouping, turn counts, locked conversation recovery, and v3 persistence.")
 
 
-def _png_fixture() -> bytes:
+def _png_fixture(rows: tuple[bytes, ...] = (b"\x40\x80\xc0" * 3,) * 2) -> bytes:
     def chunk(name, value):
         return struct.pack(">I", len(value)) + name + value + struct.pack(">I", zlib.crc32(name + value))
 
     return (
-        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 2, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress((b"\0" + b"\x40\x80\xc0" * 3) * 2)) + chunk(b"IEND", b"")
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", len(rows[0]) // 3, len(rows), 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"".join(b"\0" + row for row in rows))) + chunk(b"IEND", b"")
     )
 
 
@@ -365,6 +369,13 @@ async def _verify_desktop_tools(root: Path):
             written = await client.call_tool("write_clipboard", {"text": "本地测试"})
             assert written.structured_content == {"ok": True, "chars": 4}
             assert desktop.call_args.args[1] == {"text": "本地测试"}
+            cleanup = root / "recycle.txt"
+            cleanup.touch()
+            with patch("drive_files.send2trash", side_effect=lambda path: Path(path).unlink()) as recycle:
+                result = await client.call_tool("recycle_path", {"path": cleanup.name})
+                assert result.structured_content == {"path": cleanup.name, "recycled": True}
+                recycle.assert_called_once_with(str(cleanup))
+                assert not cleanup.exists()
 
 
 def _verify_http_validation():
@@ -376,11 +387,25 @@ def _verify_http_validation():
 
     sent = []
     redirects = {"93.184.216.34": "https://second.example/page"}
+    payload = b"\x00\xffdownload fixture" * 5000
+
+    class FixtureStream(httpx2.SyncByteStream):
+        def __iter__(self):
+            yield b"a" * 65536
+            raise httpx2.ReadError("interrupted fixture stream")
 
     def respond(request):
         sent.append(request)
         if (location := redirects.get(request.url.host)):
             return httpx2.Response(302, headers={"Location": location})
+        if request.url.path == "/broken":
+            return httpx2.Response(200, stream=FixtureStream())
+        if request.url.path == "/oversized":
+            return httpx2.Response(200, stream=httpx2.ByteStream(b"a" * (1024 * 1024 + 1)))
+        if request.url.path == "/download":
+            return httpx2.Response(200, headers={"Content-Type": "application/octet-stream"}, stream=httpx2.ByteStream(payload))
+        if request.url.path == "/missing":
+            return httpx2.Response(404, stream=httpx2.ByteStream(b"not found"))
         body = b"<html><head><title>Fixture page</title><style>secret-css</style></head><body><p>Public text</p><script>secret-js</script></body></html>"
         return httpx2.Response(200, headers={"Content-Type": "text/html; charset=utf-8"}, stream=httpx2.ByteStream(body))
 
@@ -397,6 +422,50 @@ def _verify_http_validation():
         assert [request.url.host for request in sent] == ["93.184.216.34", "1.1.1.1"]
         assert sent[0].extensions["sni_hostname"] == "first.example" and sent[0].headers["Host"] == "first.example"
         assert sent[1].headers["Host"] == "second.example" and "Authorization" not in sent[1].headers
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = ScopedFiles(root, excluded_paths=[root / "protected.bin"])
+            redirects["93.184.216.34"] = "https://second.example/download"
+
+            async def download_tool():
+                async with Client(create_server(None, root)) as client:
+                    fetched = await client.call_tool("http_fetch", {"url": "https://second.example/page"})
+                    assert fetched.structured_content["content"] == "Public text"
+                    sent.clear()
+                    result = await client.call_tool("http_download", {
+                        "url": "https://first.example", "destination_path": "payload.bin",
+                        "max_mb": 1, "headers": {"Authorization": "Bearer fixture"},
+                    })
+                    return result.structured_content
+
+            sent.clear()
+            assert asyncio.run(download_tool()) == {
+                "path": "payload.bin", "bytes_written": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+                "content_type": "application/octet-stream", "final_url": "https://second.example/download",
+            }
+            assert (root / "payload.bin").read_bytes() == payload
+            assert [request.url.host for request in sent] == ["93.184.216.34", "1.1.1.1"]
+            assert sent[0].headers["Authorization"] == "Bearer fixture" and "Authorization" not in sent[1].headers
+            for endpoint, message in (("broken", "ReadError"), ("oversized", "1 MiB"), ("missing", "HTTP 404")):
+                _expect_tool_error(
+                    lambda: power_http.http_download(files, f"https://second.example/{endpoint}", "payload.bin", overwrite=True, max_mb=1),
+                    message,
+                )
+                assert (root / "payload.bin").read_bytes() == payload
+                assert not list(root.glob(".mcp-*"))
+
+            for destination, message in (("payload.bin", "exists"), ("../payload.bin", "component"), ("protected.bin", "protected")):
+                count = len(sent)
+                _expect_tool_error(lambda: power_http.http_download(files, "https://second.example/download", destination), message)
+                assert len(sent) == count
+            _expect_tool_error(lambda: power_http.http_download(files, "https://second.example", "other.bin", max_mb=201), "200")
+            redirects["93.184.216.34"] = "http://127.0.0.1:17662"
+            _expect_tool_error(
+                lambda: power_http.http_download(files, "https://first.example", "redirect.bin"), "public",
+            )
+            assert not (root / "redirect.bin").exists() and not list(root.glob(".mcp-*"))
+
         redirects["93.184.216.34"] = "http://127.0.0.1:17662"
         sent.clear()
         _expect_tool_error(lambda: power_http.http_fetch("https://first.example", "GET", None, True, 200, 5), "public")
@@ -484,10 +553,317 @@ def verify_power_tools_units():
     print("Power tool units passed for Windows paths, desktop/clipboard dispatch, PDF fallback, SSRF pinning and redirects, memory persistence, and job-tree shutdown.")
 
 
+def _verify_edit_rollback(root: Path):
+    files = ScopedFiles(root)
+    (root / "edit.txt").write_bytes(b"old\r\nuntouched\r\n")
+    (root / "replace.txt").write_bytes(b"\xff\x00\r\n")
+    (root / "existing").mkdir()
+    edits = [
+        {"path": "edit.txt", "edits": [{"target": "old", "replacement": "new"}]},
+        {"path": "existing/new/deep/created.txt", "create_text": "first new file"},
+        {"path": "replace.txt", "create_text": "replacement", "overwrite": True},
+        {"path": "missing/parent/fail.txt", "create_text": "injected failure here"},
+    ]
+    assert not files.apply_edits(edits, dry_run=True)["applied"]
+    write = files._atomic_write_bytes
+    disk_failed = False
+
+    def fail_last(destination, content, *, replace_existing):
+        nonlocal disk_failed
+        if disk_failed or destination.name == "fail.txt":
+            disk_failed = True
+            raise OSError("injected write failure")
+        write(destination, content, replace_existing=replace_existing)
+
+    with patch.object(files, "_atomic_write_bytes", side_effect=fail_last):
+        try:
+            files.apply_edits(edits)
+        except OSError as error:
+            assert str(error) == "injected write failure" and not getattr(error, "__notes__", None)
+        else:
+            raise AssertionError("The injected write should fail.")
+    assert (root / "edit.txt").read_bytes() == b"old\r\nuntouched\r\n"
+    assert (root / "replace.txt").read_bytes() == b"\xff\x00\r\n"
+    assert list((root / "existing").iterdir()) == [] and not (root / "missing").exists()
+    assert not list(root.rglob(".mcp-*"))
+    assert files.apply_edits(edits)["files_count"] == 4
+    assert (root / "edit.txt").read_bytes() == b"new\r\nuntouched\r\n"
+
+
+async def _verify_offline_roots(root: Path):
+    mounted = list_mounted_drives()
+    actual_drive = Path(root.anchor)
+    offline = next(Path(f"{letter}:/") for letter in "ZYXWVUTSRQPONMLKJIHGFEDCBA" if Path(f"{letter}:/") not in mounted)
+    scoped_path = root / "reports" / "预算.txt"
+    scoped_path.parent.mkdir()
+    scoped_path.write_text("test", encoding="utf-8")
+    shifted_path = offline / scoped_path.relative_to(actual_drive)
+    with patch("drive_files.list_mounted_drives", return_value=[actual_drive]):
+        for default in (offline, root / "missing-default"):
+            scope = ScopeConfig.from_dict({"mode": "all_drives", "default_root": str(default)})
+            assert scope.default_root == default
+            files = ScopedFiles(scope.default_root, all_drives=True)
+            assert [entry["name"] for entry in files.list_directory("")["entries"]] == [str(actual_drive)]
+            for operation in (lambda: files.write_text("unsafe.txt", "blocked"), lambda: files.resolve("", allow_root=True)):
+                _expect_tool_error(operation, "explicit mounted drive path")
+            assert files.read_text(str(scoped_path))["text"] == "test"
+            _expect_tool_error(lambda: files.file_path(str(shifted_path)), f"Matching path found on mounted drive: {scoped_path}")
+            _expect_tool_error(lambda: files.file_path(str(shifted_path)), f"Currently mounted drives: {actual_drive}")
+
+        protected = ScopedFiles(actual_drive, all_drives=True, excluded_paths=[scoped_path.parent])
+        try:
+            protected.file_path(str(shifted_path))
+        except ToolError as error:
+            assert "Matching path" not in str(error) and "mounted drives" in str(error)
+        else:
+            raise AssertionError("The offline path should be inaccessible.")
+
+        async with Client(create_server(None, scope)) as client:
+            for action in (
+                ("run_command", {"command": "Write-Output fixture"}),
+                ("background_job_control", {"action": "start", "command": "Write-Output fixture"}),
+            ):
+                result = await client.call_tool(*action, raise_on_error=False)
+                assert result.is_error and "explicit mounted drive path" in result.content[0].text
+
+    multi = ScopeConfig.from_dict({"roots": [str(offline), str(root)]})
+    assert multi.default_root == root
+    async with Client(create_server(None, multi)) as client:
+        listing = await client.call_tool("list_directory", {})
+        assert [entry["name"] for entry in listing.structured_content["entries"]] == [str(root)]
+        text = await client.call_tool("read_text", {"path": str(scoped_path)})
+        assert text.structured_content["text"] == "test"
+
+
+def _verify_session_headers():
+    hub = ActivityHub()
+    first = hub.start_call("read_text", {"path": "source.txt"}, session_header="session-a")
+    hub.finish_call(first, data={"path": "source.txt"})
+    source = hub.full_state()["items"][-1]["conv_id"]
+    locked = hub.action_new_conversation("Locked", lock=True)["id"]
+    running = hub.start_call("write_document", {"path": "draft.xlsx"}, session_header="session-a")
+    item = hub.full_state()["items"][-1]
+    assert item["conv_id"] == locked and item["target_path"] == "draft.xlsx"
+    hub.finish_call(running, data={"path": "folder/draft.xlsx", "format": "xlsx"})
+    assert item["target_path"] == "folder/draft.xlsx"
+    assert hub.action_merge_conversation(source, locked) and hub._session_header_map["session-a"] == locked
+    assert hub.action_delete_conversation(locked) and not hub._session_header_map
+
+    with patch("activity_monitor.MAX_SESSION_HEADERS", 2):
+        for header in ("first", "second", "first", "third"):
+            call_id = hub.start_call("list_directory", {}, session_header=header)
+            hub.finish_call(call_id)
+        assert list(hub._session_header_map) == ["first", "third"]
+
+    hub = ActivityHub()
+    with patch("activity_monitor.MAX_ITEMS", 2), patch("activity_monitor.MAX_CONVERSATIONS", 2):
+        first = hub.start_call("list_directory", {}, session_header="first")
+        second = hub.start_call("list_directory", {}, session_header="second")
+        third = hub.start_call("list_directory", {}, session_header="third")
+        assert {item["id"] for item in hub.full_state()["items"]} == {first, second, third}
+        hub.finish_call(second)
+        assert set(hub._session_header_map) == {"first", "third"}
+        assert {item["id"] for item in hub.full_state()["items"]} == {first, third}
+        hub.finish_call(first, error="still tracked")
+        assert hub.full_state()["items"][0]["status"] == "error"
+        hub.finish_call(third)
+
+
+async def _verify_monitor_cancellation_and_save(root: Path):
+    history = root / "activity-history.json"
+    hub = ActivityHub(storage_path=history)
+    middleware = ActivityMonitorMiddleware(hub)
+    entered = asyncio.Event()
+
+    async def call_next(_context):
+        entered.set()
+        await asyncio.Future()
+
+    context = SimpleNamespace(message=SimpleNamespace(name="read_text", arguments={"path": "cancelled.txt"}))
+    task = asyncio.create_task(middleware.on_call_tool(context, call_next))
+    await entered.wait()
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("Middleware must re-raise cancellation.")
+    assert hub.full_state()["items"][-1]["preview"] == "调用已取消"
+    assert hub.full_state()["items"][-1]["status"] == "error"
+
+    fsync = os.fsync
+    began = threading.Event()
+    release = threading.Event()
+    event_thread = threading.get_ident()
+    calls = []
+
+    def delayed_sync(fd):
+        calls.append(threading.get_ident())
+        began.set()
+        release.wait(5)
+        fsync(fd)
+
+    with patch("activity_monitor.os.fsync", side_effect=delayed_sync):
+        try:
+            assert await asyncio.to_thread(began.wait, 3), "Timed out waiting for the background history save."
+            assert len(calls) == 1 and calls[0] != event_thread
+            for index in range(12):
+                call_id = hub.start_call("read_text", {"path": f"after-{index}.txt"})
+                hub.finish_call(call_id, data={"text": "saved"})
+            await asyncio.sleep(0)
+            assert len(calls) == 1
+        finally:
+            release.set()
+        await hub.flush_pending()
+    assert ActivityHub(storage_path=history).full_state()["items"] == hub.full_state()["items"]
+
+
+async def _sse_client(port: int):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
+    await writer.drain()
+    assert b"200 OK" in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+    headers = await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
+    event = json.loads(headers.decode("utf-8").removeprefix("data: "))
+    assert event["type"] == "state"
+    return reader, writer, event["state"]
+
+
+async def _verify_sse_lifecycle():
+    hub = ActivityHub()
+    async with hub.subscribe() as queue:
+        for index in range(queue.maxsize + 1):
+            hub._broadcast({"index": index})
+        assert queue.get_nowait() is None
+
+    async with asyncio.timeout(5):
+        async with run_monitor_server(hub, 0) as monitor:
+            port = monitor.sockets[0].getsockname()[1]
+            reader, writer, state = await _sse_client(port)
+            assert state["items"] == []
+            hub.start_call("read_text", {"path": "live.txt"})
+            for index in range(260):
+                hub._broadcast({"index": index})
+            with suppress(ConnectionError):
+                assert await reader.read() == b""
+            writer.close()
+            with suppress(ConnectionError):
+                await writer.wait_closed()
+            reader, writer, state = await _sse_client(port)
+            assert state["items"][0]["target_path"] == "live.txt"
+            assert hub._subscribers
+        assert not hub._subscribers
+        assert await reader.read() == b""
+        writer.close()
+        await writer.wait_closed()
+
+
+async def _verify_hud_security(root: Path):
+    target = root / "visible file.txt"
+    target.write_text("fixture", encoding="utf-8")
+    protected = root / "protected file.txt"
+    protected.touch()
+    directory = root / "visible directory"
+    directory.mkdir()
+    junction = root / "visible junction"
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "New-Item -ItemType Junction -Path $env:GEMINI_TEST_LINK -Target $env:GEMINI_TEST_TARGET | Out-Null"],
+        env={**os.environ, "GEMINI_TEST_LINK": str(junction), "GEMINI_TEST_TARGET": str(directory)},
+        check=True, capture_output=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    hub = ActivityHub()
+    hub.attach_files(ScopedFiles(root, excluded_paths=[protected]))
+    try:
+        async with run_monitor_server(hub, 0) as monitor:
+            port = monitor.sockets[0].getsockname()[1]
+            async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5) as client:
+                page = await client.get("/")
+                assert f'<meta name="hud-token" content="{hub.hud_token}">' in page.text
+                assert page.headers["X-Frame-Options"] == "DENY"
+                assert (await client.get("/api/state", headers={"Host": "LoCaLhOsT"})).status_code == 200
+                for headers in (
+                    {"Host": "external.invalid"}, {"Host": "localhost.external.invalid"},
+                    {"Host": ""}, {"Host": "127.0.0.1:65536"}, {"Origin": "null"},
+                    {"Origin": "https://external.invalid"}, {"Origin": "http://127.0.0.1.external.invalid"},
+                ):
+                    assert (await client.get("/api/state", headers=headers)).status_code == 403, headers
+                assert (await client.get("/events", headers={"Origin": "https://external.invalid"})).status_code == 403
+
+                auth = {"X-HUD-Token": hub.hud_token, "Origin": f"http://localhost:{port}"}
+                for endpoint in ("/api/conversations/new", "/api/clear", "/api/path/action", "/api/jobs/stop", "/api/unknown"):
+                    assert (await client.post(endpoint, json={})).status_code == 403
+                for headers in (
+                    {**auth, "X-HUD-Token": "incorrect"},
+                    {**auth, "Content-Type": "text/plain"},
+                    {**auth, "Origin": "http://external.invalid"},
+                    {**auth, "Host": "127.0.0.1.external.invalid"},
+                ):
+                    assert (await client.post("/api/conversations/new", json={}, headers=headers)).status_code == 403, headers
+                assert not hub.full_state()["conversations"]
+                accepted = await client.post("/api/conversations/new", json={"title": "授权操作"}, headers={
+                    **auth, "Content-Type": "application/json; charset=utf-8",
+                })
+                assert accepted.json()["ok"]
+
+                with patch("activity_monitor.os.startfile") as launch, \
+                        patch("activity_monitor.subprocess.Popen") as explorer, \
+                        patch.object(power_windows, "write_clipboard") as clipboard:
+                    actions = [("copy", target), ("open", target), ("reveal", target), ("reveal", directory), ("open", root)]
+                    for action, path in actions:
+                        result = await client.post("/api/path/action", json={"action": action, "path": str(path)}, headers=auth)
+                        assert result.raise_for_status().json() == {"ok": True, "path": str(path)}
+                    assert clipboard.call_args.args == (str(target),)
+                    assert [call.args for call in launch.call_args_list] == [(str(target),), (str(root),)]
+                    assert [call.args[0] for call in explorer.call_args_list] == [
+                        ["explorer.exe", f"/select,{target}"], ["explorer.exe", str(directory)],
+                    ]
+                    for path, message in ((junction, "reparse"), (protected, "protected"), (root.parent, "authorized")):
+                        result = await client.post("/api/path/action", json={"action": "open", "path": str(path)}, headers=auth)
+                        assert result.status_code == 400 and message in result.json()["error"], result.text
+                    assert launch.call_count == 2
+    finally:
+        junction.rmdir()
+
+
+def _verify_serve_shutdown():
+    for interruption in (KeyboardInterrupt, asyncio.CancelledError):
+        jobs = BackgroundJobManager()
+        with patch.object(sys, "argv", ["server.py", "--local-test"]), \
+                patch.dict(os.environ, {"GEMINI_MCP_PILOT_TEST_TOKEN": secrets.token_urlsafe(32)}), \
+                patch.object(local_mcp, "BackgroundJobManager", return_value=jobs), \
+                patch.object(local_mcp.FastMCP, "run_http_async", side_effect=interruption), \
+                patch.object(jobs, "shutdown", wraps=jobs.shutdown) as shutdown, \
+                patch.object(ActivityHub, "flush_to_disk", autospec=True) as flushed:
+            local_mcp.main()
+            shutdown.assert_called_once()
+            flushed.assert_called_once()
+
+
+def verify_v11_units():
+    _verify_session_headers()
+    asyncio.run(_verify_sse_lifecycle())
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        _verify_edit_rollback(root)
+        asyncio.run(_verify_offline_roots(root))
+        asyncio.run(_verify_monitor_cancellation_and_save(root))
+        asyncio.run(_verify_hud_security(root))
+        with patch("server.PRIVATE", root / "private"):
+            token = _load_hud_token()
+            assert re.fullmatch(r"[A-Za-z0-9_-]{32}", token)
+            assert _load_hud_token() == token
+            assert ActivityHub().hud_token != token
+    _verify_serve_shutdown()
+    print("v1.1 stability checks passed for rollback, offline paths, routing, cancellation, background saves, HUD security and SSE reconnection/shutdown.")
+
+
 def verify_power_tools_integration(call, root: Path):
     root.mkdir()
     png = _png_fixture()
     (root / "chart.png").write_bytes(png)
+    (root / "crop.png").write_bytes(_png_fixture((b"\0\0\xff" * 2 + b"\xff\0\0",) * 2))
     _document_fixtures(root, png)
 
     def path(name=""):
@@ -521,6 +897,57 @@ def verify_power_tools_integration(call, root: Path):
     assert pdf["total_pages"] == 2 and pdf["metadata"]["/Title"] == "PDF fixture"
     assert pdf["outline_titles"] == ["Fixture outline"] and "Second page" in pdf["pages"][0]["text"]
     rejected("read_document", path="../server.py")
+
+    sheets = [
+        {"name": "统计", "headers": ["地区", "数量", "已确认", "公式", "备注"],
+         "rows": [["深圳", 2, True, "=SUM(B2:B3)", "  中文字段  "], ["杭州", -3.25, False, None, "第二行"]],
+         "freeze_header": True, "auto_filter": True},
+        {"name": "Other", "rows": [[1, None, "=1+1"]]},
+    ]
+    result = structured("write_document", path=path("generated.xlsx"), sheets=sheets)
+    assert result["sheets"] == ["统计", "Other"] and result["bytes_written"] == (root / "generated.xlsx").stat().st_size
+    generated = structured("read_document", path=path("generated.xlsx"), sheet="统计")
+    assert generated["rows"] == [sheets[0]["headers"], *sheets[0]["rows"]]
+    assert structured("read_document", path=path("generated.xlsx"), sheet="Other")["rows"] == [[1, None, "=1+1"]]
+    with zipfile.ZipFile(root / "generated.xlsx") as package:
+        worksheet = ET.fromstring(package.read("xl/worksheets/sheet1.xml"))
+        assert worksheet.find(".//{*}pane").attrib["ySplit"] == "1"
+        assert worksheet.find("{*}autoFilter").attrib["ref"] == "A1:E3"
+        assert worksheet.find(".//{*}c[@r='A1']").get("s") == "1"
+        assert worksheet.find(".//{*}c[@r='C2']").get("t") == "b"
+        assert worksheet.find(".//{*}c[@r='D2']/{*}f").text == "SUM(B2:B3)"
+        assert len(worksheet.findall("{*}cols/{*}col")) == 5
+        styles = ET.fromstring(package.read("xl/styles.xml"))
+        assert styles.findall("{*}fonts/{*}font")[1].find("{*}b") is not None
+    rejected("write_document", path=path("generated.xlsx"), sheets=sheets)
+    rejected("write_document", path=path("invalid.xlsx"), sheets=[{"name": "dup"}, {"name": "DUP"}])
+    assert not (root / "invalid.xlsx").exists()
+
+    blocks = [
+        {"type": "heading", "level": 2, "text": "工程小结"},
+        {"type": "paragraph", "text": "第一行\n第二行\t结尾 & 工况"},
+        {"type": "bullet", "text": "检查项"},
+        {"type": "table", "rows": [["名称", "结果"], ["产量", "A|B"]]},
+        {"type": "image", "path": path("chart.png"), "width_inches": 2.5, "caption": "图一"},
+    ]
+    result = structured("write_document", path=path("generated.docx"), title="验证报告", blocks=blocks)
+    assert result["block_count"] == len(blocks) and result["images"] == 1
+    generated = structured("read_document", path=path("generated.docx"))
+    assert generated["paragraphs"] == ["验证报告", "## 工程小结", "第一行\n第二行\t结尾 & 工况", "- 检查项", "图一"]
+    assert "A\\|B" in generated["tables"][0] and generated["embedded_images"][0]["bytes"] == len(png)
+    with zipfile.ZipFile(root / "generated.docx") as package:
+        doc = ET.fromstring(package.read("word/document.xml"))
+        assert doc.find(".//{*}tblBorders/{*}bottom") is not None
+        assert doc.find(".//{*}inline/{*}extent").get("cx") == str(round(2.5 * 914400))
+        assert package.read("word/media/image1.png") == png
+        assert package.testzip() is None
+    original = (root / "generated.docx").read_bytes()
+    rejected("write_document", path=path("generated.docx"), overwrite=True, blocks=[{"type": "image", "path": "../server.py"}])
+    assert (root / "generated.docx").read_bytes() == original and not list(root.glob(".mcp-*"))
+    rejected("write_document", path="../outside.xlsx", sheets=sheets)
+    replaced = structured("write_document", path=path("generated.docx"), title="更新报告", overwrite=True)
+    assert replaced["format"] == "docx" and structured("read_document", path=path("generated.docx"))["text"] == "更新报告"
+
     for options in (
         {"path": path("chart.png")},
         {"path": path("report.docx"), "archive_member": "word/media/chart.png"},
@@ -532,6 +959,29 @@ def verify_power_tools_integration(call, root: Path):
         metadata = json.loads(next(block["text"] for block in result["content"] if block["type"] == "text"))
         assert image["mimeType"] == "image/png" and base64.b64decode(image["data"]).startswith(png[:8])
         assert metadata["width"] == options.get("max_dimension", 3) and metadata["archive_member"] == options.get("archive_member")
+        assert (metadata["original_width"], metadata["original_height"], metadata["crop_box"]) == (3, 2, None)
+    crop = [2, 0, 1, 2]
+    cropped = call("view_image", path=path("crop.png"), crop_box=crop, max_dimension=1)
+    assert not cropped.get("isError"), cropped
+    metadata = json.loads(next(block["text"] for block in cropped["content"] if block["type"] == "text"))
+    assert (metadata["width"], metadata["height"], metadata["original_width"], metadata["original_height"]) == (1, 1, 3, 2)
+    assert metadata["crop_box"] == crop
+    pixel = power_windows._powershell("""
+        Add-Type -AssemblyName System.Drawing
+        $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($request.data))
+        $bitmap = [Drawing.Bitmap]::new($stream)
+        try {
+            $pixel = $bitmap.GetPixel(0, 0)
+            return @{ red=$pixel.R; green=$pixel.G; blue=$pixel.B }
+        } finally { $bitmap.Dispose(); $stream.Dispose() }
+        """, {"data": next(block["data"] for block in cropped["content"] if block["type"] == "image")})
+    assert pixel["red"] > 200 and pixel["green"] < 5 and pixel["blue"] < 5, pixel
+    archived_crop = call("view_image", path=path("report.docx"), archive_member="word/media/chart.png", crop_box=[1, 0, 2, 1])
+    assert not archived_crop.get("isError"), archived_crop
+    metadata = json.loads(next(block["text"] for block in archived_crop["content"] if block["type"] == "text"))
+    assert (metadata["width"], metadata["height"], metadata["crop_box"]) == (2, 1, [1, 0, 2, 1])
+    for out_of_bounds in ([2, 0, 2, 2], [-1, 0, 1, 1], [0, 0, 0, 1], [0, 0, 1]):
+        rejected("view_image", path=path("crop.png"), crop_box=out_of_bounds)
     rejected("view_image", path=path("report.docx"), archive_member="../word/media/chart.png")
 
     for directory, content in (("left", "before"), ("right", "after")):
@@ -546,6 +996,9 @@ def verify_power_tools_integration(call, root: Path):
     trees = structured("compare_files", left_path=path("left"), right_path=path("right"))
     assert trees["modified"] == ["change.txt"] and trees["identical_count"] == 1
     assert trees["only_in_left"] == ["left-only.txt"] and trees["only_in_right"] == ["right-only.txt"]
+    assert not trees["truncated"]
+    limited_tree = structured("compare_files", left_path=path("left"), right_path=path("right"), max_files=1)
+    assert limited_tree["truncated"] and limited_tree["only_in_left"] == limited_tree["only_in_right"] == []
 
     git = find_git()
     assert git, "Git for Windows is required by the Git integration test."
@@ -609,6 +1062,11 @@ def verify_power_tools_integration(call, root: Path):
     db_path = path("sample.sqlite")
     schema = {entry["name"]: entry for entry in structured("query_sqlite", db_path=db_path)["tables"]}
     assert schema["notes"]["row_count"] == 2 and schema["names"]["type"] == "view"
+    with closing(sqlite3.connect(root / "large.sqlite")) as database, database:
+        database.execute("CREATE TABLE bulky(data BLOB)")
+        database.execute("INSERT INTO bulky VALUES (zeroblob(?))", (17 * 1024 * 1024,))
+    large = structured("query_sqlite", db_path=path("large.sqlite"))["tables"][0]
+    assert large["row_count"] is None and large["columns"][0]["name"] == "data"
     limited = structured("query_sqlite", db_path=db_path, sql="SELECT name FROM notes WHERE id > ? ORDER BY id", params=[0], max_rows=1)
     assert limited == {"columns": ["name"], "rows": [["alpha"]], "truncated": True}
     assert structured("query_sqlite", db_path=db_path, sql="PRAGMA table_info(notes)")["rows"][1][1] == "name"
@@ -633,6 +1091,8 @@ def verify_power_tools_integration(call, root: Path):
     assert processes["processes"] and any(entry["port"] == 17659 for entry in processes["ports"])
     for url in ("http://127.0.0.1:17662", "http://localhost"):
         rejected("http_fetch", url=url)
+        rejected("http_download", url=url, destination_path=path("blocked-download.bin"))
+    assert not (root / "blocked-download.bin").exists()
 
     note = structured("memory_write", action="upsert", key="fixture", content="Project check", tags=["Release"])
     assert note["entry"]["updated_at"] and structured("memory_read", query="CHECK", tag="release")["total"] == 1
@@ -659,10 +1119,65 @@ def _remove_fixture_tree(path: Path):
     shutil.rmtree(fixture, onexc=retry_read_only)
 
 
+def _verify_streamed_command(call, cwd: str):
+    script = (
+        "$out = [Console]::OpenStandardOutput(); $err = [Console]::OpenStandardError(); "
+        "$encoding = [Text.Encoding]::ASCII; "
+        f"$out.Write($encoding.GetBytes('A' * {MAX_CMD_STDOUT_BYTES}), 0, {MAX_CMD_STDOUT_BYTES}); "
+        f"$err.Write($encoding.GetBytes('B' * {MAX_CMD_STDERR_BYTES}), 0, {MAX_CMD_STDERR_BYTES}); "
+    )
+    for extra in ("", "$flood = $encoding.GetBytes('Z' * 65536); for ($i=0; $i -lt 32; $i++) { "
+                      "$out.Write($flood, 0, $flood.Length); $err.Write($flood, 0, $flood.Length) }"):
+        result = call("run_command", command=script + extra, cwd=cwd)["structuredContent"]
+        assert result["exit_code"] == 0 and not result["timed_out"], result
+        assert result["stdout"] == "A" * MAX_CMD_STDOUT_BYTES and result["stderr"] == "B" * MAX_CMD_STDERR_BYTES
+        assert result["stdout_truncated"] == result["stderr_truncated"] == bool(extra)
+
+
+def _verify_job_hud(client, call, cwd: str, hud_url: str, headers: dict):
+    with client.stream("GET", hud_url + "/events", timeout=10) as stream:
+        lines = stream.raise_for_status().iter_lines()
+        assert json.loads(next(lines)[6:])["type"] == "state"
+        started = call("background_job_control", action="start", cwd=cwd, command=(
+            "$ProgressPreference = 'SilentlyContinue'; $encoding = [Text.Encoding]::ASCII; "
+            "[Console]::OpenStandardOutput().Write($encoding.GetBytes('o' * 6500), 0, 6500); "
+            "[Console]::OpenStandardError().Write($encoding.GetBytes('e' * 6500), 0, 6500); "
+            "[Console]::Out.Flush(); [Console]::Error.Flush(); [Threading.Thread]::Sleep(25000)"
+        ))["structuredContent"]
+        assert started["status"] == "running"
+        job_id = started["job_id"]
+
+        def wait_for_job(predicate):
+            for line in lines:
+                if not line.startswith("data: "):
+                    continue
+                event = json.loads(line[6:])
+                if event["type"] == "job" and event["job"]["job_id"] == job_id and predicate(event["job"]):
+                    return event["job"]
+            raise AssertionError("The job SSE stream closed before delivering the expected state.")
+
+        first = wait_for_job(lambda job: job["status"] == "running")
+        assert first["stdout"] == first["stderr"] == ""
+        live = wait_for_job(lambda job: len(job["stdout"]) == len(job["stderr"]) == 6000)
+        assert live["status"] == "running" and live["started_at"] > 0
+        snapshot = client.get(hud_url + "/api/state").raise_for_status().json()
+        observed = next(job for job in snapshot["jobs"] if job["job_id"] == job_id)
+        assert observed["stdout"] == "o" * 6000 and observed["stderr"] == "e" * 6000, {
+            name: (len(observed[name]), repr(observed[name][-32:]), len(live[name]), repr(live[name][-32:]))
+            for name in ("stdout", "stderr")
+        }
+        stopped = client.post(hud_url + "/api/jobs/stop", json={"job_id": job_id}, headers=headers).raise_for_status().json()
+        assert stopped["ok"] and stopped["job"]["status"] == "stopped"
+        assert wait_for_job(lambda job: job["status"] == "stopping")["job_id"] == job_id
+        finished = wait_for_job(lambda job: job["status"] == "stopped")
+        assert finished["finished_at"] >= finished["started_at"] and finished["stdout"] == live["stdout"]
+
+
 def main():
     verify_all_drives_policy()
     verify_conversation_engine()
     verify_power_tools_units()
+    verify_v11_units()
 
     token = secrets.token_urlsafe(32)
     suffix = secrets.token_hex(6)
@@ -692,7 +1207,8 @@ def main():
             assert rpc(client, "initialize", init, token="incorrect").status_code == 401
             initialized = rpc(client, "initialize", init, token=token).raise_for_status().json()["result"]
             version = initialized["protocolVersion"]
-            assert initialized.get("instructions") and "Antigravity" in initialized["instructions"]
+            for term in ("Antigravity", "write_document", "http_download", "crop_box"):
+                assert term in initialized["instructions"]
             print(f"Authentication, MCP handshake ({version}), and server instructions passed.")
 
             tools = rpc(client, "tools/list", {}, token=token, version=version).raise_for_status().json()["result"]["tools"]
@@ -718,10 +1234,12 @@ def main():
                 "run_command",
             }
             expected_tools |= POWER_TOOLS
-            assert len(tools) == 36 and {tool["name"] for tool in tools} == expected_tools, [t["name"] for t in tools]
+            assert len(tools) == 38 and {tool["name"] for tool in tools} == expected_tools, [t["name"] for t in tools]
             for tool in tools:
                 if tool["name"] in POWER_TOOLS:
-                    assert tool["annotations"]["openWorldHint"] == (tool["name"] == "http_fetch"), tool
+                    assert tool["annotations"]["openWorldHint"] == (tool["name"] in {"http_fetch", "http_download"}), tool
+                if tool["name"] in {"write_document", "http_download"}:
+                    assert tool["annotations"]["destructiveHint"] == (tool["name"] == "write_document"), tool
 
             def call(tool, **arguments):
                 result = rpc(client, "tools/call", {"name": tool, "arguments": arguments}, token=token, version=version)
@@ -731,6 +1249,12 @@ def main():
             sha256 = hashlib.sha256(content.encode()).hexdigest()
             assert call("write_text", path=name, text=content)["structuredContent"]["sha256"] == sha256
             assert file_path.read_bytes() == content.encode()
+            listed = call("list_directory")["structuredContent"]
+            assert any(entry["name"] == name for entry in listed["entries"])
+            assert call("file_info", path=name)["structuredContent"]["size"] == len(content.encode())
+            assert name in call("search_names", pattern=name)["structuredContent"]["matches"]
+            chunk = call("read_file_chunk", path=name, offset=4, length=4)["structuredContent"]
+            assert base64.b64decode(chunk["base64"]) == content.encode()[4:8] and chunk["next_offset"] == 8
             read_full = call("read_text", path=name)["structuredContent"]
             assert read_full["text"] == content and read_full["sha256"] == sha256 and read_full["total_lines"] == 4
             read_slice = call("read_text", path=name, start_line=1, end_line=2, with_line_numbers=True)["structuredContent"]
@@ -774,6 +1298,17 @@ def main():
             )["structuredContent"]
             assert ok_batch["files_count"] == 2 and (subdir_path / "nested" / "a.txt").read_text(encoding="utf-8") == "alpha\n"
             assert "MCP v2 OK" in file_path.read_text(encoding="utf-8")
+            assert not call("create_directory", path=f"{subdir}/binary").get("isError")
+            binary_path = f"{subdir}/binary/data.bin"
+            written = call("write_file_chunk", path=binary_path, base64_data="AP8=")["structuredContent"]
+            assert written["next_offset"] == 2
+            assert call("write_file_chunk", path=binary_path, offset=2, base64_data="gA==")["structuredContent"]["next_offset"] == 3
+            copied = f"{subdir}/binary/copied.bin"
+            moved = f"{subdir}/binary/moved.bin"
+            assert not call("copy_path", source=binary_path, destination=copied).get("isError")
+            assert not call("move_path", source=copied, destination=moved).get("isError")
+            assert (subdir_path / "binary" / "moved.bin").read_bytes() == b"\0\xff\x80"
+            assert not (subdir_path / "binary" / "copied.bin").exists()
 
             assert call("read_text", path="../server.py")["isError"]
             assert call("write_text", path=f"{name}:alternate", text="unexpected")["isError"]
@@ -791,8 +1326,10 @@ def main():
 
             cmd_res = call("run_command", command="Write-Output '中文输出-OK'", cwd=subdir)["structuredContent"]
             assert cmd_res["exit_code"] == 0 and cmd_res["stdout"] == "中文输出-OK" and not cmd_res["timed_out"]
-            timeout_res = call("run_command", command="Start-Sleep -Seconds 5", timeout_sec=1)["structuredContent"]
-            assert timeout_res["timed_out"] is True and timeout_res["exit_code"] == -1
+            timeout_res = call("run_command", command="Write-Output 'before timeout'; Start-Sleep -Seconds 5",
+                               timeout_sec=2)["structuredContent"]
+            assert timeout_res["timed_out"] is True and timeout_res["exit_code"] == -1 and timeout_res["stdout"] == "before timeout"
+            _verify_streamed_command(call, subdir)
 
             assert not call("write_text", path=name, text="value = 2\n", expected_sha256=new_sha).get("isError")
             assert file_path.read_text(encoding="utf-8") == "value = 2\n"
@@ -800,17 +1337,23 @@ def main():
             verify_power_tools_integration(call, subdir_path / "power-tools")
 
             # Verify Live HUD HTTP endpoints & conversation REST APIs
-            hud_html = client.get("http://127.0.0.1:17663/").raise_for_status().text
-            assert "Gemini MCP 实时工作台" in hud_html and "openPipWindow" in hud_html
-            hud_state = client.get("http://127.0.0.1:17663/api/state").raise_for_status().json()
+            hud_url = "http://127.0.0.1:17663"
+            hud_html = client.get(hud_url + "/").raise_for_status().text
+            for label in ("Gemini MCP 实时工作台", "openPipWindow", "后台长任务", "最近异常", "复制路径", "X-HUD-Token"):
+                assert label in hud_html
+            hud_token = re.search(r'<meta name="hud-token" content="([A-Za-z0-9_-]+)">', hud_html)[1]
+            hud_headers = {"X-HUD-Token": hud_token}
+            _verify_job_hud(client, call, subdir, hud_url, hud_headers)
+            hud_state = client.get(hud_url + "/api/state").raise_for_status().json()
             assert len(hud_state["items"]) >= 10
             assert any(c["id"] == SYSTEM_VERIFY_CONV_ID for c in hud_state["conversations"])
             image_calls = [item for item in hud_state["items"] if item["tool"] == "view_image" and item["status"] == "done"]
-            assert len(image_calls) == 3 and any(item["result_summary"].startswith("图像 3 × 2") for item in image_calls)
+            assert len(image_calls) == 5 and any(item["result_summary"].startswith("图像 3 × 2") for item in image_calls)
             assert any("word/media/chart.png" in item["preview"] for item in image_calls)
+            assert any(item["result_summary"].startswith("裁剪图像 1 × 1") and item["target_path"].endswith("crop.png") for item in image_calls)
 
             def read_event_state():
-                with client.stream("GET", "http://127.0.0.1:17663/events", timeout=5) as stream:
+                with client.stream("GET", hud_url + "/events", timeout=5) as stream:
                     first_line = next(stream.raise_for_status().iter_lines())
                     assert first_line.startswith("data: "), first_line
                     event = json.loads(first_line[6:])
@@ -818,14 +1361,17 @@ def main():
                     return event["state"]
 
             assert read_event_state() == hud_state
-            created = client.post("http://127.0.0.1:17663/api/conversations/new", json={"title": "测试新对话", "lock": True}).raise_for_status().json()
+            created = client.post(hud_url + "/api/conversations/new", json={"title": "测试新对话", "lock": True},
+                                  headers=hud_headers).raise_for_status().json()
             assert created["ok"] and created["conversation"]["title"] == "测试新对话"
             cid = created["conversation"]["id"]
             reconnected = read_event_state()
             assert reconnected["routing"]["target_conv_id"] == cid
             assert any(c["id"] == cid for c in reconnected["conversations"])
-            assert client.post("http://127.0.0.1:17663/api/conversations/rename", json={"conv_id": cid, "title": "改名后对话"}).raise_for_status().json()["ok"]
-            assert client.post("http://127.0.0.1:17663/api/conversations/delete", json={"conv_id": cid}).raise_for_status().json()["ok"]
+            assert client.post(hud_url + "/api/conversations/rename", json={"conv_id": cid, "title": "改名后对话"},
+                               headers=hud_headers).raise_for_status().json()["ok"]
+            assert client.post(hud_url + "/api/conversations/delete", json={"conv_id": cid},
+                               headers=hud_headers).raise_for_status().json()["ok"]
 
             print(f"All {len(expected_tools)} tools, multi-conversation HUD APIs, UTF-8 PowerShell terminal, and security checks passed.")
     finally:

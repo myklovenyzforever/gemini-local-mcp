@@ -10,6 +10,7 @@ import shutil
 import stat
 import tempfile
 import threading
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
@@ -204,10 +205,11 @@ class ScopedFiles:
         self.root = root.absolute()
         self.all_drives = all_drives
         self.roots = [r.absolute() for r in roots] if roots else [self.root]
-        self.multi_root = self.all_drives or len(self.roots) > 1
+        self.multi_root = self.all_drives or len(self.roots) > 1 or (bool(roots) and self.root not in self.roots and not self.root.is_dir())
         self._excluded_norms = sorted({prefix for path in (excluded_paths or []) for prefix in _scope_prefixes(path)})
         self.lock = threading.Lock()
-        self.checked_directory(self.root)
+        if self.root.is_dir() or not self.multi_root:
+            self.checked_directory(self.root)
 
     def _is_excluded(self, path: Path) -> bool:
         if not self._excluded_norms:
@@ -261,9 +263,11 @@ class ScopedFiles:
         requested = Path(normalized)
         if requested.anchor:
             if self.all_drives:
-                drive_root = Path(f"{requested.anchor[0].upper()}:\\")
+                if not requested.is_absolute() or not requested.drive:
+                    raise ToolError("Use an absolute path with an explicit drive letter.")
+                drive_root = Path(requested.drive.upper() + "\\")
                 if not os.path.isdir(drive_root):
-                    raise ToolError(f"Drive {drive_root} is not mounted or accessible.")
+                    raise self._offline_drive_error(drive_root, requested.relative_to(drive_root).parts)
                 base = drive_root
                 rel = requested.relative_to(drive_root)
             else:
@@ -280,11 +284,8 @@ class ScopedFiles:
                     raise ToolError("Use a path within an authorized drive or directory.")
         else:
             base = self.root
-            if self.all_drives and not os.path.isdir(base):
-                mounted = list_mounted_drives()
-                if not mounted:
-                    raise ToolError("No local drives are currently mounted.")
-                base = mounted[0]
+            if self.multi_root and not base.is_dir():
+                raise ToolError(f"Default root {base} is unavailable. Provide an explicit mounted drive path within scope.")
             rel = requested
 
         parts = rel.parts
@@ -294,8 +295,28 @@ class ScopedFiles:
             self._validate_component(part)
         return base, parts
 
+    def _offline_drive_error(self, drive: Path, parts: tuple[str, ...]) -> ToolError:
+        for part in parts:
+            self._validate_component(part)
+        mounted = list_mounted_drives()
+        names = ", ".join(map(str, mounted)) or "none"
+        hints = [f"Drive {drive} is not mounted or accessible. Currently mounted drives: {names}."]
+        if parts:
+            for candidate in mounted:
+                if candidate == drive:
+                    continue
+                try:
+                    match = self._resolve_parts(candidate, parts, missing_ok=False)
+                except (ToolError, OSError):
+                    continue
+                hints.append(f"Matching path found on mounted drive: {match}")
+        return ToolError("\n".join(hints))
+
     def resolve(self, path: str, *, missing_ok: bool = False, allow_root: bool = False) -> Path:
         base, parts = self._select_base_and_parts(path, allow_root=allow_root)
+        return self._resolve_parts(base, parts, missing_ok=missing_ok)
+
+    def _resolve_parts(self, base: Path, parts: tuple[str, ...], *, missing_ok: bool) -> Path:
         self.checked_directory(base)
         target = base
         for index, part in enumerate(parts):
@@ -312,7 +333,9 @@ class ScopedFiles:
                 raise ToolError("The parent must be a directory.")
         return target
 
-    def resolve_with_parents(self, path: str, *, create_parents: bool = False) -> Path:
+    def resolve_with_parents(
+        self, path: str, *, create_parents: bool = False, created_dirs: list[Path] | None = None,
+    ) -> Path:
         if not create_parents:
             return self.resolve(path, missing_ok=True)
         base, parts = self._select_base_and_parts(path, allow_root=False)
@@ -328,6 +351,8 @@ class ScopedFiles:
                 if last:
                     return target
                 target.mkdir()
+                if created_dirs is not None:
+                    created_dirs.append(target)
                 info = self.checked_info(target)
             if not last and not stat.S_ISDIR(info.st_mode):
                 raise ToolError("The parent must be a directory.")
@@ -361,9 +386,8 @@ class ScopedFiles:
         }
 
     def _active_roots(self) -> list[Path]:
-        if self.all_drives:
-            return list_mounted_drives()
-        return [r for r in self.roots if os.path.isdir(r)]
+        roots = list_mounted_drives() if self.all_drives else [r for r in self.roots if r.is_dir()]
+        return [root for root in roots if not self._is_excluded(root)]
 
     def list_directory(self, path: str = "", offset: int = 0, limit: int = 100) -> dict:
         """List files and directories at a path. Omit path in multi-drive mode to list the accessible roots."""
@@ -839,22 +863,58 @@ class ScopedFiles:
             "next_offset": offset + length if len(data) > length else None,
         }
 
+    @staticmethod
+    @contextmanager
+    def _staged_output(destination: Path):
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".mcp-", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                yield stream, temporary
+            finally:
+                try:
+                    stream.close()
+                finally:
+                    temporary.unlink(missing_ok=True)
+
     def _atomic_write_bytes(self, destination: Path, content: bytes, *, replace_existing: bool) -> None:
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".mcp-", delete=False) as file:
-                temporary = Path(file.name)
-                file.write(content)
-                file.flush()
-                os.fsync(file.fileno())
+        with self._staged_output(destination) as (stream, temporary):
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
             if replace_existing:
                 temporary.replace(destination)
             else:
                 temporary.rename(destination)
-            temporary = None
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+
+    @contextmanager
+    def staged_file(self, path: str, *, overwrite: bool = False):
+        """Yield a scoped destination and a binary stream, publishing the result on success."""
+        def target() -> Path:
+            destination = self.resolve(path, missing_ok=True)
+            if destination.is_dir():
+                raise ToolError("Select a regular file rather than a directory.")
+            if not overwrite and destination.exists():
+                raise ToolError("File already exists. Pass overwrite=True to replace it.")
+            return destination
+
+        try:
+            with self.lock:
+                destination = target()
+            with self._staged_output(destination) as (stream, temporary):
+                yield destination, stream
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                with self.lock:
+                    if target() != destination:
+                        raise ToolError("The destination changed while the file was prepared.")
+                    if overwrite:
+                        temporary.replace(destination)
+                    else:
+                        temporary.rename(destination)
+        except OSError as exc:
+            raise ToolError(f"Could not write the file: {exc}") from None
 
     def replace_file(
         self,
@@ -984,9 +1044,10 @@ class ScopedFiles:
                     shown = self.display_path(target)
                     staged.append({
                         "target": target,
+                        "raw_path": item_path,
                         "shown": shown,
                         "action": "edited",
-                        "replace_existing": True,
+                        "original": raw,
                         "create_parents": False,
                         "bytes": new_bytes,
                         "hunks_applied": hunks_applied,
@@ -1025,51 +1086,96 @@ class ScopedFiles:
 
                     existed = target.exists()
                     before = ""
+                    original = None
                     if existed:
-                        if not target.is_file():
+                        if not stat.S_ISREG(self.checked_info(target).st_mode):
                             raise ToolError(f"{item_path}: target exists and is not a regular file.")
                         expected_sha = op.get("expected_sha256")
-                        if expected_sha is not None:
-                            if hashlib.sha256(target.read_bytes()).hexdigest() != expected_sha.lower():
-                                raise ToolError(f"{item_path}: file hash has changed.")
-                        elif not overwrite:
+                        if expected_sha is None and not overwrite:
                             raise ToolError(f"{item_path}: file already exists (set overwrite=True to replace).")
-                        try:
-                            before = target.read_bytes().decode("utf-8", errors="replace")
-                        except OSError:
-                            before = ""
+                        original = target.read_bytes()
+                        if expected_sha is not None:
+                            if hashlib.sha256(original).hexdigest() != expected_sha.lower():
+                                raise ToolError(f"{item_path}: file hash has changed.")
+                        before = original.decode("utf-8", errors="replace")
                     shown = self.display_path(target)
                     staged.append({
                         "target": target,
                         "raw_path": item_path,
                         "shown": shown,
                         "action": "overwritten" if existed else "created",
-                        "replace_existing": existed,
+                        "original": original,
                         "create_parents": create_parents,
                         "bytes": new_bytes,
                         "hunks_applied": 0,
                         "diff": _unified_diff(shown, before, create_text) if existed else f"+++ b/{shown} ({len(new_bytes)} bytes)",
                     })
 
-            results = []
-            for item in staged:
-                if not dry_run:
-                    dest = self.resolve_with_parents(item["raw_path"], create_parents=True) if item["create_parents"] else item["target"]
-                    self._atomic_write_bytes(dest, item["bytes"], replace_existing=item["replace_existing"])
-                results.append({
+            results = [
+                {
                     "path": item["shown"],
                     "action": item["action"],
                     "hunks_applied": item["hunks_applied"],
                     "bytes_written": len(item["bytes"]),
                     "sha256": hashlib.sha256(item["bytes"]).hexdigest(),
                     "diff": item["diff"],
-                })
+                }
+                for item in staged
+            ]
+            if not dry_run:
+                self._commit_edits(staged)
 
         return {
             "applied": not dry_run,
             "files_count": len(results),
             "results": results,
         }
+
+    def _commit_edits(self, staged: list[dict]) -> None:
+        with ExitStack() as backups:
+            originals: dict[Path, Path] = {}
+            for item in staged:
+                if item["original"] is not None:
+                    destination = self.resolve(item["raw_path"])
+                    if destination != item["target"]:
+                        raise ToolError("The destination changed while the edit was prepared.")
+                    stream, backup = backups.enter_context(self._staged_output(destination))
+                    # Keep a ready-to-rename backup in case the write failure leaves no free space.
+                    stream.write(item["original"])
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    stream.close()
+                    originals[destination] = backup
+
+            written: list[Path] = []
+            created_dirs: list[Path] = []
+            try:
+                for item in staged:
+                    destination = self.resolve_with_parents(
+                        item["raw_path"], create_parents=item["create_parents"], created_dirs=created_dirs,
+                    )
+                    if destination != item["target"]:
+                        raise ToolError("The destination changed while the edit was prepared.")
+                    self._atomic_write_bytes(destination, item["bytes"], replace_existing=destination in originals)
+                    written.append(destination)
+            except BaseException as error:
+                for destination in reversed(written):
+                    try:
+                        self.resolve(str(destination), missing_ok=True)
+                        if destination in originals:
+                            originals[destination].replace(destination)
+                        else:
+                            destination.unlink(missing_ok=True)
+                    except (OSError, ToolError) as rollback_error:
+                        error.add_note(f"Could not roll back {destination}: {rollback_error}")
+                for directory in reversed(created_dirs):
+                    try:
+                        self.resolve(str(directory), missing_ok=True).rmdir()
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ToolError) as rollback_error:
+                        error.add_note(f"Could not remove {directory}: {rollback_error}")
+                raise
 
     def write_file_chunk(
         self,

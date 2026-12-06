@@ -110,9 +110,12 @@ class _AgentMemory:
                     **({"deleted": True} if action == "delete" else {"entry": notes[key]})}
 
 
-def register_power_tools(mcp: FastMCP, files: ScopedFiles, *, storage_dir: Path | None = None) -> BackgroundJobManager:
+def register_power_tools(
+    mcp: FastMCP, files: ScopedFiles, *, storage_dir: Path | None = None, jobs: BackgroundJobManager | None = None,
+) -> BackgroundJobManager:
     """Register scoped document, desktop, developer, network, and memory tools."""
-    jobs = BackgroundJobManager()
+    if jobs is None:
+        jobs = BackgroundJobManager()
     memory = _AgentMemory(storage_dir)
 
     @mcp.tool(annotations=_READ)
@@ -125,10 +128,20 @@ def register_power_tools(mcp: FastMCP, files: ScopedFiles, *, storage_dir: Path 
         result = power_documents.read_document(source, sheet, start_page, end_page, start_row, max_rows)
         return {"path": files.display_path(source), **result}
 
+    @mcp.tool(annotations=_DESTRUCTIVE)
+    def write_document(
+        path: str, title: str = "", blocks: list[dict] | None = None,
+        sheets: list[dict] | None = None, overwrite: bool = False,
+    ) -> dict:
+        """Write a DOCX from a title and heading, paragraph, bullet, table or image blocks, or an XLSX from named sheets with headers, rows, formulas, freeze_header and auto_filter. PNG and JPEG image blocks use an authorized path."""
+        return power_documents.write_document(files, path, title, blocks, sheets, overwrite)
+
     @mcp.tool(annotations=_READ, output_schema=None)
-    def view_image(path: str, archive_member: str | None = None, max_dimension: int = 2048) -> list:
-        """View a PNG, JPEG, WebP, GIF or BMP file, or an image member inside an authorized Office or ZIP archive."""
-        return power_windows.view_image(files, path, archive_member, max_dimension)
+    def view_image(
+        path: str, archive_member: str | None = None, max_dimension: int = 2048, crop_box: list[int] | None = None,
+    ) -> list:
+        """View an authorized image file or archive member. Crop to [x, y, width, height] in original pixels before scaling to max_dimension."""
+        return power_windows.view_image(files, path, archive_member, max_dimension, crop_box)
 
     @mcp.tool(annotations=_READ, output_schema=None)
     def capture_screen(monitor: int = 1, window_title: str | None = None, max_dimension: int = 1920) -> list:
@@ -146,9 +159,9 @@ def register_power_tools(mcp: FastMCP, files: ScopedFiles, *, storage_dir: Path 
         return power_windows.write_clipboard(text)
 
     @mcp.tool(annotations=_READ)
-    def compare_files(left_path: str, right_path: str, context_lines: int = 3) -> dict:
-        """Compare two authorized files by SHA-256 and UTF-8 diff, or recursively compare the contents of two directories."""
-        return power_files.compare_files(files, left_path, right_path, context_lines)
+    def compare_files(left_path: str, right_path: str, context_lines: int = 3, max_files: int = 5000) -> dict:
+        """Compare two authorized files by SHA-256 and UTF-8 diff, or sample up to max_files per directory tree. A truncated comparison reports only verified differences."""
+        return power_files.compare_files(files, left_path, right_path, context_lines, max_files)
 
     @mcp.tool(annotations=_READ)
     def git_status_diff(
@@ -194,7 +207,7 @@ def register_power_tools(mcp: FastMCP, files: ScopedFiles, *, storage_dir: Path 
         """List background jobs or read a job's status and UTF-8 output tails, optionally waiting up to 25 seconds."""
         deadline = asyncio.get_running_loop().time() + min(max(wait_seconds, 0.0), 25.0)
         result = jobs.status(job_id, tail_chars)
-        while job_id and result["status"] == "running":
+        while job_id and result["status"] in ("running", "stopping"):
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
@@ -222,6 +235,14 @@ def register_power_tools(mcp: FastMCP, files: ScopedFiles, *, storage_dir: Path 
     ) -> dict:
         """Fetch a public HTTP or HTTPS URL with bounded output and validated public addresses on each redirect."""
         return power_http.http_fetch(url, method, headers, extract_text, max_chars, timeout_seconds)
+
+    @mcp.tool(annotations={"destructiveHint": False, "openWorldHint": True})
+    def http_download(
+        url: str, destination_path: str, overwrite: bool = False, max_mb: int = 50,
+        timeout_seconds: int = 60, headers: dict[str, str] | None = None,
+    ) -> dict:
+        """Stream a public HTTP or HTTPS file to an authorized path and return its SHA-256. Each redirect is checked and pinned to a public IP. max_mb accepts 1 to 200 MiB."""
+        return power_http.http_download(files, url, destination_path, overwrite, max_mb, timeout_seconds, headers)
 
     @mcp.tool(annotations=_READ)
     def memory_read(query: str | None = None, tag: str | None = None, key: str | None = None) -> dict:

@@ -1,4 +1,4 @@
-$examplePublicUrl = 'https://mcp.example.com'
+﻿$examplePublicUrl = 'https://mcp.example.com'
 $initConfigCommand = '.\scripts\init-config.ps1 -PublicUrl https://mcp.yourdomain.com'
 
 function Get-ProjectConfig([string]$Project) {
@@ -40,4 +40,30 @@ function Get-PublicOrigin($Config) {
         throw 'Enter an HTTPS origin hostname without a path or port.'
     }
     return $origin
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Content) {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($Path, $Content, $utf8)
+}
+
+function Get-NaturalSortKey([string]$Text) {
+    return [regex]::Replace($Text, '\d+', {
+        param($match)
+        return $match.Value.PadLeft(20, '0')
+    })
+}
+
+function Find-BundledExecutable([string]$Project, [string]$Pattern, [string]$RelativePath) {
+    $bin = Join-Path $Project 'bin'
+    if (-not (Test-Path -LiteralPath $bin -PathType Container)) { return $null }
+    $installations = @(Get-ChildItem -LiteralPath $bin -Directory -Filter $Pattern -ErrorAction SilentlyContinue |
+        Sort-Object -Property @{ Expression = { Get-NaturalSortKey $_.Name }; Descending = $true }, @{ Expression = 'Name'; Descending = $true })
+    foreach ($installation in $installations) {
+        $exe = Join-Path $installation.FullName $RelativePath
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            return Get-Item -LiteralPath $exe
+        }
+    }
+    return $null
 }
