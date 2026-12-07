@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import http.client
 import json
@@ -10,11 +11,16 @@ import queue
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
+import zlib
+from ctypes import wintypes
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +28,6 @@ import win32api
 import win32con
 import win32event
 import win32gui
-import win32ui
 import pywintypes
 import winerror
 
@@ -60,6 +65,8 @@ ID_TOOL_PROFILE_CODING = 1012
 ID_TOOL_PROFILE_OFFICE_RESEARCH = 1013
 ID_TOOL_PROFILE_AUTOMATION = 1014
 ID_TOGGLE_DESKTOP_CONTROL = 1015
+ID_TOGGLE_DOCK_FOLLOW = 1017
+ID_TOGGLE_AUTO_COMPANION = 1018
 
 TOOL_PROFILES = (
     ("all", ID_TOOL_PROFILE_ALL, "全能模式（全部工具）", "全能"),
@@ -71,10 +78,12 @@ TOOL_PROFILE_IDS = {command_id: profile for profile, command_id, _, _ in TOOL_PR
 TOOL_PROFILE_LABELS = {profile: label for profile, _, _, label in TOOL_PROFILES}
 
 STATUS_COLORS = {
-    "green": 0x0071CC2E,
-    "yellow": 0x0023A6F5,
-    "red": 0x006C5CFF,
+    "green": ((34, 197, 94), (74, 222, 128)),
+    "yellow": ((245, 158, 11), (251, 191, 36)),
+    "red": ((239, 68, 68), (248, 113, 113)),
 }
+SPARKLE_COLORS = ((59, 130, 246), (124, 92, 250), (224, 99, 119))
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def load_config(project: Path) -> dict[str, Any]:
@@ -139,57 +148,114 @@ def shell_notify(action: int, data: tuple[Any, ...]) -> None:
     notify(action, data)
 
 
-def create_status_icon(status: str) -> int:
-    color = STATUS_COLORS.get(status, STATUS_COLORS["red"])
-    size = 32
-    screen_dc = win32gui.GetDC(0)
-    dc = win32ui.CreateDCFromHandle(screen_dc)
-    color_dc = dc.CreateCompatibleDC()
-    mask_dc = dc.CreateCompatibleDC()
-    color_bitmap = win32ui.CreateBitmap()
-    mask_bitmap = win32ui.CreateBitmap()
-    color_bitmap.CreateCompatibleBitmap(dc, size, size)
-    mask_bitmap.CreateCompatibleBitmap(dc, size, size)
-    color_dc.SelectObject(color_bitmap)
-    mask_dc.SelectObject(mask_bitmap)
-    brushes: list[Any] = []
+def _mix_rgb(start: tuple[int, ...], end: tuple[int, ...], amount: float) -> tuple[float, ...]:
+    return tuple(a + (b - a) * amount for a, b in zip(start, end))
+
+
+@lru_cache(maxsize=12)
+def _render_status_icon_rgba(status: str, size: int) -> bytes:
+    if size <= 0:
+        raise ValueError("Status icon size must be positive.")
+    base, highlight = STATUS_COLORS.get(status, STATUS_COLORS["red"])
+    samples = [(index + 0.5) * 16 / size for index in range(size * 4)]
+    # Soften the astroid near each axis to round the four tips.
+    smoothing = 1.1 ** 0.6
+    normalizer = (26 ** 2 + 1.1 ** 2) ** 0.3 - smoothing
+    star = [(((point - 30) ** 2 + 1.1 ** 2) ** 0.3 - smoothing) / normalizer for point in samples]
+    jewel = [(point - 49) ** 2 for point in samples]
+    jewel_colors = [_mix_rgb(base, highlight, max(0.0, min(1.0, (49 - point) / 9.5)) * 0.8) for point in samples]
+    gradients = []
+    for offset in range(len(samples) * 2 - 1):
+        t = max(0.0, min((samples[0] * 2 + offset * 16 / size - 34) / 52, 1.0))
+        first_stop = int(t > 0.5)
+        gradients.append(_mix_rgb(SPARKLE_COLORS[first_stop], SPARKLE_COLORS[first_stop + 1], t * 2 - first_stop))
+
+    pixels = bytearray(size * size * 4)
+    for y in range(size):
+        for x in range(size):
+            red = green = blue = coverage = 0
+            for sy in range(y * 4, y * 4 + 4):
+                for sx in range(x * 4, x * 4 + 4):
+                    distance = jewel[sx] + jewel[sy]
+                    if distance <= 9.5 ** 2:
+                        r, g, b = jewel_colors[sy]
+                    elif distance >= 12.5 ** 2 and star[sx] + star[sy] <= 1:
+                        r, g, b = gradients[sx + sy]
+                    else:
+                        continue
+                    red += r
+                    green += g
+                    blue += b
+                    coverage += 1
+            if coverage:
+                index = (y * size + x) * 4
+                pixels[index:index + 4] = bytes((
+                    round(red / coverage), round(green / coverage), round(blue / coverage), round(255 * coverage / 16),
+                ))
+    return bytes(pixels)
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+@lru_cache(maxsize=12)
+def render_status_icon_png(status: str, size: int = 64) -> bytes:
+    pixels = _render_status_icon_rgba(status, size)
+    stride = size * 4
+    scanlines = b"".join(b"\0" + pixels[offset:offset + stride] for offset in range(0, len(pixels), stride))
+    return (PNG_SIGNATURE + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(scanlines)) + _png_chunk(b"IEND", b""))
+
+
+def _create_bitmap_icon(status: str, size: int) -> int:
+    rgba = _render_status_icon_rgba(status, size)
+    mask_stride = (size + 15) // 16 * 2
+    bgra = bytearray(len(rgba))
+    mask_bits = bytearray(size * mask_stride)
+    for y in range(size):
+        for x in range(size):
+            source = ((size - 1 - y) * size + x) * 4
+            r, g, b, alpha = rgba[source:source + 4]
+            target = (y * size + x) * 4
+            bgra[target:target + 4] = bytes(((b * alpha + 127) // 255, (g * alpha + 127) // 255, (r * alpha + 127) // 255, alpha))
+            if alpha == 0:
+                mask_bits[y * mask_stride + x // 8] |= 0x80 >> (x % 8)
+
+    gdi = ctypes.windll.gdi32
+    create_dib = gdi.CreateDIBSection
+    create_dib.argtypes = (wintypes.HDC, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD)
+    create_dib.restype = wintypes.HBITMAP
+    create_mask = gdi.CreateBitmap
+    create_mask.argtypes = (ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p)
+    create_mask.restype = wintypes.HBITMAP
+    header = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, size, size, 1, 32, 0, len(bgra), 0, 0, 0, 0))
+    bits = ctypes.c_void_p()
+    color = create_dib(None, header, 0, ctypes.byref(bits), None, 0)
+    if not color:
+        raise ctypes.WinError()
+    mask = None
     try:
-        black = win32ui.CreateBrush()
-        black.CreateSolidBrush(0)
-        brushes.append(black)
-        white = win32ui.CreateBrush()
-        white.CreateSolidBrush(0x00FFFFFF)
-        brushes.append(white)
-        dot = win32ui.CreateBrush()
-        dot.CreateSolidBrush(color)
-        brushes.append(dot)
-
-        color_dc.SelectObject(black)
-        color_dc.FillRect((0, 0, size, size), black)
-        color_dc.SelectObject(white)
-        color_dc.Ellipse((4, 4, 28, 28))
-        color_dc.SelectObject(dot)
-        color_dc.Ellipse((7, 7, 25, 25))
-
-        mask_dc.SelectObject(white)
-        mask_dc.FillRect((0, 0, size, size), white)
-        mask_dc.SelectObject(black)
-        mask_dc.Ellipse((4, 4, 28, 28))
-        return win32gui.CreateIconIndirect(
-            (True, 0, 0, mask_bitmap.GetHandle(), color_bitmap.GetHandle())
-        )
+        ctypes.memmove(bits, bytes(bgra), len(bgra))
+        mask = create_mask(size, size, 1, 1, ctypes.create_string_buffer(bytes(mask_bits)))
+        if not mask:
+            raise ctypes.WinError()
+        return win32gui.CreateIconIndirect((True, 0, 0, mask, color))
     finally:
-        for brush in brushes:
-            try:
-                win32gui.DeleteObject(brush.GetSafeHandle())
-            except pywintypes.error:
-                pass
-        color_dc.DeleteDC()
-        mask_dc.DeleteDC()
-        win32gui.DeleteObject(color_bitmap.GetHandle())
-        win32gui.DeleteObject(mask_bitmap.GetHandle())
-        dc.DeleteDC()
-        win32gui.ReleaseDC(0, screen_dc)
+        if mask:
+            win32gui.DeleteObject(mask)
+        win32gui.DeleteObject(color)
+
+
+def create_status_icon(status: str) -> int:
+    user32 = ctypes.windll.user32
+    icon_px = max(32, min(64, user32.GetSystemMetrics(win32con.SM_CXSMICON) * 2))
+    png = render_status_icon_png(status)
+    create_icon = user32.CreateIconFromResourceEx
+    create_icon.argtypes = (ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD, ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    create_icon.restype = wintypes.HICON
+    icon = create_icon(ctypes.create_string_buffer(png), len(png), True, 0x00030000, icon_px, icon_px, 0)
+    return icon or _create_bitmap_icon(status, icon_px)
 
 
 def append_menu(menu: int, text: str, command_id: int, checked: bool = False, separator: bool = False) -> None:
@@ -208,12 +274,16 @@ def build_menu(
     autostart_installed: bool,
     tool_profile: str = "all",
     desktop_enabled: bool = True,
+    dock_follow: bool = False,
+    auto_companion: bool = True,
 ) -> int:
     menu = win32gui.CreatePopupMenu()
     routing_label = "已锁定" if routing_mode == "locked" else "智能自动"
     selected_profile = tool_profile if isinstance(tool_profile, str) and tool_profile in TOOL_PROFILE_LABELS else "all"
     profile_label = TOOL_PROFILE_LABELS[selected_profile]
     append_menu(menu, "打开实时工作台 (HUD)", ID_OPEN_HUD)
+    append_menu(menu, "双窗磁吸同步最小化/唤醒", ID_TOGGLE_DOCK_FOLLOW, checked=dock_follow)
+    append_menu(menu, "打开 Gemini 时自动弹出 3:1 工作台", ID_TOGGLE_AUTO_COMPANION, checked=auto_companion)
     append_menu(menu, f"切换对话分流：当前 [{routing_label}]", ID_TOGGLE_ROUTING)
     append_menu(menu, "热重启 MCP 服务", ID_RESTART_MCP)
     append_menu(menu, "", 0, separator=True)
@@ -275,6 +345,10 @@ class TrayApp:
         self.routing_mode = "auto"
         self.tool_profile = "all"
         self.desktop_enabled = True
+        self.dock_follow = False
+        self.auto_companion = True
+        self.dock_snap_pending = False
+        self.last_dock_snap_at = float("-inf")
         self.services_ready = False
         self.sse_connected = False
         self.current_status = "red"
@@ -342,14 +416,13 @@ class TrayApp:
             win32gui.DestroyIcon(self.hicon)
             self.hicon = None
 
-    def _notify(self, title: str, message: str, is_error: bool = False) -> None:
+    def _notify(self, title: str, message: str, is_error: bool = False, *, force: bool = False) -> None:
         with self.lock:
-            if not self.prefs.get("notifications_enabled", True):
-                return
             now = time.monotonic()
-            if now - self.last_notification_at < 8.0:
-                return
-            self.last_notification_at = now
+            if not force:
+                if not self.prefs.get("notifications_enabled", True) or now - self.last_notification_at < 8.0:
+                    return
+                self.last_notification_at = now
         self.notification_queue.put((title, shorten(message, 240), is_error))
         self._post(WM_TRAY_NOTIFY)
 
@@ -390,6 +463,7 @@ class TrayApp:
         with self.lock:
             settings = state.get("settings") or {}
             self._apply_settings(settings)
+            self._apply_dock(state.get("dock"))
             self.items = {
                 item.get("id"): item
                 for item in (state.get("items") or [])
@@ -404,6 +478,14 @@ class TrayApp:
             if routing.get("mode") in ("auto", "locked"):
                 self.routing_mode = routing["mode"]
         self._recompute_status()
+
+    def _apply_dock(self, dock: Any) -> None:
+        if isinstance(dock, dict):
+            with self.lock:
+                if isinstance(dock.get("magnetic_follow"), bool):
+                    self.dock_follow = dock["magnetic_follow"]
+                if isinstance(dock.get("auto_companion"), bool):
+                    self.auto_companion = dock["auto_companion"]
 
     def _handle_upsert(self, item: dict[str, Any]) -> None:
         item_id = item.get("id")
@@ -457,6 +539,8 @@ class TrayApp:
             payload = event.get("payload")
             if isinstance(payload, dict):
                 self._apply_settings(payload.get("settings"))
+        elif event_type == "dock":
+            self._apply_dock(event.get("dock"))
         elif event_type == "upsert" and isinstance(event.get("item"), dict):
             self._handle_upsert(event["item"])
             routing = event.get("routing")
@@ -556,6 +640,70 @@ class TrayApp:
         except (OSError, ValueError):
             self._notify("无法切换工具场景档位", "请确认 MCP 与 HUD 已启动，且 HUD 令牌存在。", is_error=True)
 
+    def _post_dock(self, payload: dict[str, Any]) -> dict[str, Any]:
+        token = (self.private / "hud.token").read_text(encoding="utf-8-sig").strip()
+        if not token:
+            raise OSError("missing HUD token")
+        request = urllib.request.Request(
+            self.base_url + "/api/dock",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": self.base_url, "X-HUD-Token": token},
+            method="POST",
+        )
+        try:
+            response = self.opener.open(request, timeout=15)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            result = json.load(response)
+        if not isinstance(result, dict) or not result.get("ok") or not isinstance(result.get("dock"), dict):
+            message = result.get("error") if isinstance(result, dict) else None
+            raise ValueError(message or "工作台返回了无效的双窗贴靠结果。")
+        dock = result["dock"]
+        self._apply_dock(dock)
+        return dock
+
+    def _dock_snap(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            if self.dock_snap_pending or now - self.last_dock_snap_at < 0.6:
+                return
+            self.dock_snap_pending = True
+            self.last_dock_snap_at = now
+        try:
+            self._post_dock({"action": "snap", "auto_launch": True})
+        except (OSError, ValueError):
+            try:
+                self._open_hud()
+            except OSError:
+                self._notify("无法打开工作台", "请确认 MCP 服务和浏览器可用。", is_error=True, force=True)
+        finally:
+            with self.lock:
+                self.dock_snap_pending = False
+
+    def _toggle_dock(self, command_id: int) -> None:
+        with self.lock:
+            if command_id == ID_TOGGLE_AUTO_COMPANION:
+                payload = {"action": "set_auto_companion", "auto_companion": not self.auto_companion}
+            elif self.dock_follow:
+                payload = {"action": "undock"}
+            else:
+                payload = {"action": "set_follow", "magnetic_follow": True}
+        try:
+            dock = self._post_dock(payload)
+        except OSError:
+            self._notify("双窗贴靠不可用", "无法连接实时工作台，请启动 MCP 服务后重试。", is_error=True, force=True)
+        except ValueError as exc:
+            self._notify("双窗贴靠操作失败", str(exc), is_error=True, force=True)
+        else:
+            if command_id == ID_TOGGLE_AUTO_COMPANION:
+                message = "打开 Gemini 时将自动打开工作台。" if dock.get("auto_companion") else "已关闭工作台自动弹出。"
+            elif dock.get("magnetic_follow"):
+                message = "已开启双窗磁吸联动。"
+            else:
+                message = "已解除双窗磁吸联动。"
+            self._notify("双窗贴靠", message)
+
     def _toggle_desktop_control(self) -> None:
         enabled = not self.desktop_enabled
         try:
@@ -628,10 +776,11 @@ class TrayApp:
         )
 
     def _open_hud(self) -> None:
-        now = time.monotonic()
-        if now - self.last_hud_open_at < 0.6:
-            return
-        self.last_hud_open_at = now
+        with self.lock:
+            now = time.monotonic()
+            if now - self.last_hud_open_at < 0.6:
+                return
+            self.last_hud_open_at = now
         self._run_manage("monitor")
 
     def _open_doctor(self) -> None:
@@ -657,6 +806,8 @@ class TrayApp:
     def _dispatch(self, command_id: int) -> None:
         if command_id == ID_OPEN_HUD:
             self._open_hud()
+        elif command_id in (ID_TOGGLE_DOCK_FOLLOW, ID_TOGGLE_AUTO_COMPANION):
+            threading.Thread(target=self._toggle_dock, args=(command_id,), daemon=True).start()
         elif command_id == ID_TOGGLE_ROUTING:
             threading.Thread(target=self._toggle_routing, daemon=True).start()
         elif command_id == ID_RESTART_MCP:
@@ -690,6 +841,8 @@ class TrayApp:
                 self.is_autostart_installed(),
                 self.tool_profile,
                 self.desktop_enabled,
+                self.dock_follow,
+                self.auto_companion,
             )
         try:
             x, y = win32gui.GetCursorPos()
@@ -712,7 +865,7 @@ class TrayApp:
         if message == WM_TRAY:
             event = int(lparam)
             if event in (win32con.WM_LBUTTONUP, win32con.WM_LBUTTONDBLCLK):
-                self._open_hud()
+                threading.Thread(target=self._dock_snap, daemon=True).start()
             elif event in (win32con.WM_RBUTTONUP, win32con.WM_CONTEXTMENU):
                 self._show_menu()
             return 0
@@ -790,23 +943,46 @@ def run_selftest(project: Path) -> int:
     try:
         print(f"[OK] mutex {mutex_name(project)} ({'held' if already_exists else 'acquired'})")
         for status in ("green", "yellow", "red"):
+            png = render_status_icon_png(status)
+            if not png.startswith(PNG_SIGNATURE) or struct.unpack_from(">IIBB", png, 16) != (64, 64, 8, 6):
+                raise RuntimeError(f"invalid {status} RGBA PNG header")
+            compressed_size, kind = struct.unpack_from(">I4s", png, 33)
+            raw = zlib.decompress(png[41:41 + compressed_size])
+            alphas = [raw[y * 257 + 1 + x * 4 + 3] for x, y in ((0, 0), (30, 30), (49, 49), (38, 49))]
+            if kind != b"IDAT" or alphas != [0, 255, 255, 0]:
+                raise RuntimeError(f"incorrect transparency in {status} icon")
             icon = create_status_icon(status)
             if not icon:
                 raise RuntimeError(f"failed to create {status} icon")
             win32gui.DestroyIcon(icon)
-        print("[OK] dynamic GDI status icons")
-        for selected_profile, desktop_enabled in (("coding", False), ("automation", True)):
+        fallback_icon = _create_bitmap_icon("red", 32)
+        if not fallback_icon:
+            raise RuntimeError("failed to create the alpha bitmap fallback icon")
+        win32gui.DestroyIcon(fallback_icon)
+        print("[OK] supersampled RGBA sparkle icons and monochrome-mask fallback")
+        for selected_profile, desktop_enabled, dock_follow in (("coding", False, True), ("automation", True, False)):
             menu = build_menu(
                 "auto",
                 prefs["notifications_enabled"],
                 False,
                 selected_profile,
                 desktop_enabled,
+                dock_follow,
+                auto_companion=not dock_follow,
             )
             try:
                 count = win32gui.GetMenuItemCount(menu)
                 if count < 13:
                     raise RuntimeError("tray menu is incomplete")
+                dock_commands = [win32gui.GetMenuItemID(menu, index) for index in range(3)]
+                if dock_commands != [ID_OPEN_HUD, ID_TOGGLE_DOCK_FOLLOW, ID_TOGGLE_AUTO_COMPANION]:
+                    raise RuntimeError("dock commands are missing below Open HUD")
+                dock_state = win32gui.GetMenuState(menu, ID_TOGGLE_DOCK_FOLLOW, win32con.MF_BYCOMMAND)
+                if bool(dock_state & win32con.MF_CHECKED) != dock_follow:
+                    raise RuntimeError("dock follow check state mismatch")
+                auto_state = win32gui.GetMenuState(menu, ID_TOGGLE_AUTO_COMPANION, win32con.MF_BYCOMMAND)
+                if bool(auto_state & win32con.MF_CHECKED) != (not dock_follow):
+                    raise RuntimeError("auto companion check state mismatch")
                 profile_menu = 0
                 desktop_item_found = False
                 for index in range(count):
@@ -833,7 +1009,7 @@ def run_selftest(project: Path) -> int:
                 desktop_state = win32gui.GetMenuState(menu, ID_TOGGLE_DESKTOP_CONTROL, win32con.MF_BYCOMMAND)
                 if bool(desktop_state & win32con.MF_CHECKED) != desktop_enabled:
                     raise RuntimeError("desktop control check state mismatch")
-                print(f"[OK] native tray menu ({count} items, profile submenu, UIA toggle)")
+                print(f"[OK] native tray menu ({count} items, profile submenu, UIA toggle, dock commands)")
             finally:
                 win32gui.DestroyMenu(menu)
         print("[OK] window class and message contract")

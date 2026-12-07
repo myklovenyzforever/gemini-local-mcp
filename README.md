@@ -10,7 +10,7 @@
 
 > **非官方开源项目声明（Disclaimer）**：本项目为社区独立开源工具，基于 Google 官方公开的 **Gemini Connected Apps Model Context Protocol (MCP)** 与 **OAuth 2.1** 标准构建，与 Google 官方无隶属或背书关系。
 
-让 **Google Gemini 桌面端（`Gemini.exe`）/ 网页版 / 手机 App** 拥有高度对齐 **Antigravity Desktop** 的全栈本地 Windows 工作台体验——**自动时光机快照与双栏红绿回滚、右侧沙箱交付物与 Office 转 PDF 高保真预览、Word/Excel/16:9 PPTX 零依赖原生生成、`ripgrep` 百倍极速检索与代码语义诊断、只读预演 + 单次确认批改与并发自检、零 Playwright 原生 Edge/Chrome CDP 浏览器智能体、本机 Codex/StepCode 多模型子智能体协同（支持隔离 `git worktree`）、带紧急开关的 Win32 无障碍桌面操控、动态场景工具档位以及按需自动识别的 Origin/Aspen 科研软件连接器**全部运行在你自己的 Windows 电脑本地，并配备**三栏实时工作台、一键置顶画中画（PiP）步骤条与 Windows 系统托盘管家**。
+让 **Google Gemini 桌面端（`Gemini.exe`）/ 网页版 / 手机 App** 拥有高度对齐 **Antigravity Desktop** 的全栈本地 Windows 工作台体验——**打开原装 `Gemini.exe` 自动以 `3:1`（左 75% : 右 25%）零缝隙磁吸弹出同色系高级感工作台、右侧固定 `25%~80%` 上下限比例滑块、内置本地文件树直编 + PowerShell 终端 + 提示词一键打包、自动时光机快照与双栏红绿回滚、右侧沙箱交付物与 Office 转 PDF 高保真预览、Word/Excel/16:9 PPTX 零依赖原生生成、`ripgrep` 百倍极速检索与代码语义诊断、只读预演 + 单次确认批改与并发自检、零 Playwright 原生 Edge/Chrome CDP 浏览器智能体、本机 Codex/StepCode 多模型子智能体协同（支持隔离 `git worktree`）、带紧急开关的 Win32 无障碍桌面操控、动态场景工具档位以及按需自动识别的 Origin/Aspen 科研软件连接器**全部运行在你自己的 Windows 电脑本地，并配备**高清透明渐变星标 Windows 系统托盘管家与置顶画中画（PiP）步骤条**。
 
 ---
 
@@ -34,10 +34,11 @@
   - **交付物沙箱实时预览 & 全套 Office 引擎**：零额外依赖原生生成 `.docx`、`.xlsx` 和 **16:9 `.pptx` 幻灯片**，支持调用本机隔离 Office COM 导出高保真 `.pdf`（`office_export`），并在工作台右侧 `<iframe>` 实时渲染 HTML、Markdown、Mermaid、LaTeX、SVG、PDF、图片与 Office 文档；
   - **极速检索、预演批改与代码智能**：`search_text` 自动启用 `ripgrep` 极速引擎；`plan_changes` + `apply_change_plan` 将最多 20 步跨文件改动合并为“只读 Diff 预演 → 单次确认原子落盘”；`run_checks` 并发执行最多 8 项检查；`code_intel` 提供 AST + `rg` 定义/引用跳转与 `ruff`/`pyright`/`tsc` 诊断；
   - **原生 CDP 浏览器、多模型子智能体、Win32 UIA 与科研软件联动**：零 Playwright 驱动独立隔离 Profile 的 Edge/Chrome（`[e1]` 快照、点击输入、脱敏 Console/Network 日志与网页截图）；后台非阻塞调度本机 `codex` / `stepcode` CLI（支持隔离临时 `git worktree` 编码与审查合并）；`.NET UIAutomation` 桌面无障碍操控（敏感窗口黑名单 + 托盘/工作台一键暂停开关）；本机装有 Origin / Aspen Plus 时自动暴露 `science_connector`。
-- **产品级三栏本地实时工作台、置顶步骤条 & Windows 系统托盘管家（`127.0.0.1:17662`）**：
+- **Gemini 原生视觉实时工作台、`3:1` 自动磁吸伴随 & 高清透明星标托盘管家（`127.0.0.1:17662`）**：
+  - **100% 零封号风险的 `3:1` 双窗自动磁吸伴随（`power_dock.py`）**：纯操作系统级 Win32 窗口外框定位（0 调试端口、0 网页注入、0 模拟点击，自动扣除 Win11 透明阴影边框与高分屏 DPI 误差）——**双击打开原装 `Gemini.exe` 时自动在右侧 `25%` 伴随弹出工作台（默认 `3:1`）**，支持**右侧固定 `25%~80%` 上下限比例滑块**、一键左右互换，以及双窗同步最小化/唤醒置前；
+  - **与 `Gemini.exe` 同源的 Material-3 高级感 UI & 本地 IDE 三件套**：采用冷雾灰蓝/深空灰双主题、单行胶囊顶栏与线性 SVG 图标，内置 **`动态` · `文件`（目录树浏览 + 512 KiB 在线直编保存自动建快照）· `终端`（交互式 PowerShell 控制台）· `审查`（✨ 实时预览 / 🔀 Diff 与撤回 / 🌐 浏览器 / 🤖 子智能体）** 四大胶囊视图，以及**底部提示词上下文一键组装栏**（一键复制 `@路径`、`L起-L止` 代码行与终端输出去左栏 `Ctrl+V`）；
   - 物理绑定 `127.0.0.1` 本地回环并内置 `Origin`/`Host`/`X-HUD-Token` 防跨站请求保护与严格预览沙箱 `Content-Security-Policy`（`connect-src 'none'`），绝不通过公网隧道暴露；
-  - 配备**顶部 Antigravity 同款实时任务步骤条（主窗口与 PiP 置顶小窗同步）**、**右侧可折叠四标签审查栏（✨ 实时预览 / 🔀 Diff 与撤回 / 🌐 浏览器 / 🤖 子智能体）**及时间流卡片一键查看 Diff/撤回/预览快捷按钮；
-  - 原生零依赖 **Windows 系统托盘常驻助手（`tray_host.py`）** 支持绿/黄/红动态状态图标、**工具场景档位子菜单（全能 / 极速编程 / 科研办公 / 网页与桌面自动化）**、**允许桌面无障碍操控 (UIA) 紧急开关**与任务完成气泡通知。
+  - **32 位透明抗锯齿星标系统托盘管家（`tray_host.py`）**：4×4 超采样透明渐变四角星 + 绿/黄/红状态呼吸点，支持左键一键 `3:1` 并排唤起、自动伴随开关、**工具场景档位子菜单**、**桌面无障碍操控 (UIA) 紧急开关**与任务完成气泡通知。
 - **纵深防御本地安全模型**：
   - 支持最小单目录沙箱（默认 `./pilot`）、多目录白名单，或动态全盘模式（`all_drives` + 系统/密钥目录黑名单）；
   - 强制屏蔽 MCP 自身运行与 `.private` 凭据目录，拦截 NTFS 重解析点（符号链接/目录联接）、NTFS 8.3 短路径别名绕过、UNC 路径、压缩包 Zip-Slip 路径穿越、恶意 `.git/config` 外部钩子及本机/内网 SSRF 请求。
@@ -101,10 +102,11 @@ Gemini Desktop / Web / Mobile
 Cloudflare Tunnel (bin/cloudflared.exe)
         │  仅转发至本机 127.0.0.1 回环端口
         ├──► 127.0.0.1:17661  Keycloak (单用户本地身份认证)
-        └──► 127.0.0.1:17658  FastMCP v2.0 Server (53/54 Tools + Auto Checkpoints + Dynamic Profiles)
+        └──► 127.0.0.1:17658  FastMCP v2.1 Server (53/54 Tools + Auto Checkpoints + Dynamic Profiles)
                                    │
-                                   ├──► 127.0.0.1:17662  3-Column Live Workbench HUD & PiP (预览/Diff回滚/步骤条)
-                                   └──► tray_host.py     Windows 系统托盘常驻管家 (场景档位 & UIA 紧急开关)
+                                   ├──► 127.0.0.1:17662  Gemini-Styled Live IDE Workbench & PiP (文件直编/终端/预览/Diff回滚)
+                                   ├──► power_dock.py    纯 Win32 零风险 3:1 双窗自动伴随与 25%~80% 比例磁吸引擎
+                                   └──► tray_host.py     32 位透明星标系统托盘管家 (自动伴随/场景档位/UIA 紧急开关)
 ```
 
 ---

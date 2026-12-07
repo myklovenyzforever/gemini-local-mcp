@@ -20,14 +20,17 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_access_token, get_http_headers
 from fastmcp.server.middleware import Middleware
 
+import power_dock
 import power_windows
-from drive_files import ScopedFiles
+from drive_files import ScopedFiles, scoped_text_limit
 from power_checkpoints import bind_call_context
 from power_jobs import BackgroundJobManager
 
 
 MONITOR_HOST = "127.0.0.1"
 MONITOR_PORT = 17662
+IDE_TEXT_LIMIT = 512 * 1024
+IDE_LINE_LIMIT = 4000
 MAX_CONVERSATIONS = 60
 MAX_ITEMS = 800
 MAX_PREVIEW_CHARS = 3600
@@ -710,6 +713,10 @@ class ActivityHub:
         self.files: ScopedFiles | None = None
         self.runtime: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self.dock = power_dock.WindowDockManager(
+            storage_dir=storage_path.parent if storage_path is not None else None, monitor_port=MONITOR_PORT,
+        )
+        self.dock.set_on_change(self._on_dock_change)
         self._recent_plans: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._seq = 0
         self._conv_seq = 0
@@ -752,6 +759,12 @@ class ActivityHub:
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+
+    def _on_dock_change(self, state: dict[str, Any]) -> None:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._broadcast, {"type": "dock", "dock": state})
 
     def _current_settings(self) -> dict[str, Any]:
         if self.runtime is not None:
@@ -1337,6 +1350,7 @@ class ActivityHub:
             "routing": dict(self._routing),
             "jobs": self.jobs.snapshot() if self.jobs is not None else [],
             "settings": self._current_settings(),
+            "dock": self.dock.snapshot(),
             "progress": self.runtime.progress.snapshot() if self.runtime is not None else {
                 "focus": "", "steps": [], "conv_id": None, "updated_at": None,
             },
@@ -1570,49 +1584,85 @@ MONITOR_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="hud-token" content="__HUD_TOKEN__">
 <title>Gemini MCP 实时工作台</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%3E%3Cdefs%3E%3ClinearGradient%20id='a'%20x2='1'%20y2='1'%3E%3Cstop%20stop-color='%233B82F6'/%3E%3Cstop%20offset='.5'%20stop-color='%237C5CFA'/%3E%3Cstop%20offset='1'%20stop-color='%23E06377'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath%20fill='url(%23a)'%20d='M12%201.5C13.2%207.5%2016.5%2010.6%2022.5%2012c-6%201-9.2%204.3-10.5%2010.5C10.7%2016.3%207.3%2013%201.5%2012%207.4%2010.6%2010.6%207.2%2012%201.5Z'/%3E%3C/svg%3E">
 <style id="hudStyles">
   :root {
-    color-scheme: dark light;
-    --bg: #0d1017; --panel: #141923; --card: #181e2c; --card-hover: #1f2738;
-    --border: #273047; --fg: #e7ecf6; --muted: #8b98b4; --accent: #4f8cff;
-    --accent-soft: rgba(79,140,255,0.16); --ok: #2ecc71; --run: #f5a623;
-    --err: #ff5c6c; --code-bg: #090c12; --shadow: 0 6px 22px rgba(0,0,0,0.35);
+    color-scheme: light;
+    --bg: #FFFFFF; --panel: #F0F4F9; --card: #F8FAFD; --surface: #FFFFFF; --card-hover: #E9EEF6;
+    --border: rgba(31,31,31,.08); --fg: #1F1F1F; --muted: #5F6368; --accent: #0B57D0;
+    --accent-soft: #D3E3FD; --accent-ink: #041E49; --on-accent: #FFFFFF; --code-bg: #F4F7FC;
+    --ok: #137333; --run: #995700; --err: #B3261E; --shadow: 0 6px 24px rgba(15,23,42,.12);
+    --aura: radial-gradient(120% 220px at 50% -50px, rgba(211,227,253,.50), rgba(243,232,253,.22) 52%, transparent 80%);
   }
-  @media (prefers-color-scheme: light) {
+  @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #f3f6fb; --panel: #ffffff; --card: #ffffff; --card-hover: #f0f5ff;
-      --border: #d9e1f0; --fg: #172033; --muted: #5c6b86; --accent: #2563eb;
-      --accent-soft: rgba(37,99,235,0.12); --ok: #15803d; --run: #d97706;
-      --err: #dc2626; --code-bg: #f1f5f9; --shadow: 0 6px 20px rgba(15,23,42,0.08);
+      color-scheme: dark;
+      --bg: #131314; --panel: #1E1F20; --card: #1E1F20; --surface: #252729; --card-hover: #282A2C;
+      --border: rgba(255,255,255,.08); --fg: #E3E3E3; --muted: #8E918F; --accent: #A8C7FA;
+      --accent-soft: rgba(168,199,250,.16); --accent-ink: #D3E3FD; --on-accent: #09254C; --code-bg: #0E0F11;
+      --ok: #91D5A7; --run: #F7BD73; --err: #FFB4AB; --shadow: 0 6px 24px rgba(0,0,0,.28);
+      --aura: radial-gradient(120% 210px at 50% -45px, rgba(66,133,244,.14), rgba(155,114,203,.08) 50%, transparent 82%);
     }
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; font-size: 12.5px; line-height: 1.45; }
-  button, input, select {
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font-family: "Google Sans", "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", sans-serif; font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+  button, input, select, textarea {
     font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--border);
     border-radius: 6px; padding: 4px 8px; outline: none;
   }
+  :is(button, input, select, textarea, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:disabled { opacity: .52; cursor: default; }
   button { cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; transition: border-color .12s, background .12s; }
   button:hover { border-color: var(--accent); background: var(--card-hover); }
-  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
   button.primary:hover { opacity: 0.92; }
   button.active-lock { background: rgba(245,166,35,0.18); border-color: var(--run); color: var(--run); font-weight: 600; }
   button.danger { border-color: var(--err); color: var(--err); }
   button.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 3px 6px; }
   button.ghost:hover { color: var(--fg); border-color: var(--border); background: var(--card); }
 
-  .app-shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .app-shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: var(--aura), var(--bg); }
   .topbar {
-    background: var(--panel); border-bottom: 1px solid var(--border); padding: 8px 10px;
-    display: flex; flex-direction: column; gap: 7px; flex-shrink: 0;
+    padding: 12px 14px 8px; display: flex; flex-direction: column; gap: 9px; flex-shrink: 0;
   }
-  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-  .brand { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; flex-shrink: 0; }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 34px; }
+  .brand { font-weight: 650; font-size: 15px; display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .brand-sparkle { width: 20px; height: 20px; flex: none; }
+  .mono-icon { width: 14px; height: 14px; flex: none; vertical-align: middle; }
+  .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); display: inline-block; flex-shrink: 0; }
   .dot.offline { background: var(--err); }
+  .topbar .top-actions { display: flex; flex-wrap: nowrap; gap: 4px; }
+  .masthead-btn, .prefs-popover > summary, .dock-strip button { border-radius: 999px; }
+  .masthead-btn, .prefs-popover > summary { padding: 5px 8px; background: var(--surface); }
+  .prefs-popover { position: relative; }
+  .prefs-popover > summary { display: flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; border: 1px solid var(--border); }
+  .prefs-popover > summary::-webkit-details-marker { display: none; }
+  .prefs-panel { position: absolute; z-index: 50; inset: calc(100% + 8px) 0 auto auto; width: 218px; padding: 8px; display: grid; gap: 3px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow); }
+  .prefs-panel button { justify-content: flex-start; padding: 6px 8px; }
+  .prefs-panel button.active-lock { background: var(--accent-soft); color: var(--accent-ink); }
+  .prefs-panel label { display: grid; gap: 4px; margin: 3px 5px 5px; color: var(--muted); font-size: 12px; }
+  .prefs-panel select { width: 100%; }
+  .dock-strip { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; padding: 6px 10px; border-radius: 14px; background: var(--panel); border: 1px solid var(--border); }
+  .dock-controls, .dock-ratio { display: flex; align-items: center; gap: 5px; }
+  .dock-controls { margin-right: auto; }
+  .dock-ratio { margin-left: auto; max-width: 100%; }
+  .dock-strip button { border-color: transparent; background: var(--surface); padding: 3px 7px; }
+  .dock-strip button.active-lock { background: var(--accent-soft); color: var(--accent-ink); }
+  .bound-tag { color: var(--muted); font-size: 10.5px; }
+  #dockRatioSlider { appearance: none; accent-color: var(--accent); width: 108px; min-width: 45px; cursor: ew-resize; padding: 0; border: 0; background: transparent; }
+  #dockRatioSlider::-webkit-slider-runnable-track { height: 5px; border-radius: 999px; background: var(--accent-soft); }
+  #dockRatioSlider::-webkit-slider-thumb { appearance: none; width: 13px; height: 13px; border-radius: 50%; margin-top: -4px; background: var(--accent); }
+  #dockRatioSlider::-moz-range-track { height: 5px; border-radius: 999px; background: var(--accent-soft); }
+  #dockRatioSlider::-moz-range-thumb { width: 13px; height: 13px; border-radius: 50%; border: 0; background: var(--accent); }
+  #dockRatioBadge { color: var(--accent-ink); font-size: 11px; min-width: 90px; justify-content: center; }
+  @media (max-width: 490px) {
+    .dock-controls, .dock-ratio { gap: 4px; }
+    #dockRatioSlider { width: 82px; }
+    #dockRatioBadge { min-width: 82px; }
+  }
   .focus-banner {
-    padding: 6px 9px; border-radius: 7px; background: var(--code-bg); border: 1px solid var(--border);
+    padding: 6px 10px; border-radius: 11px; background: var(--card); border: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   .focus-banner.running { border-color: var(--run); }
@@ -1632,7 +1682,7 @@ MONITOR_HTML = r"""<!doctype html>
   .conv-pill .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .conv-pill .cnt { font-size: 10.5px; opacity: 0.78; padding: 0 5px; border-radius: 99px; background: var(--code-bg); }
 
-  .workspace { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+  .workspace { display: flex; flex: 1; min-height: 0; overflow: hidden; position: relative; }
   .sidebar {
     width: 225px; border-right: 1px solid var(--border); background: var(--panel);
     display: none; flex-direction: column; flex-shrink: 0;
@@ -1641,7 +1691,8 @@ MONITOR_HTML = r"""<!doctype html>
     .sidebar { display: flex; }
     .conv-strip-wrap { display: none; }
   }
-  .side-head { padding: 8px; border-bottom: 1px solid var(--border); display: flex; gap: 5px; }
+  .side-head { padding: 10px; display: flex; gap: 5px; }
+  .side-head button { border-radius: 999px; background: var(--surface); }
   .conv-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
   .conv-item {
     padding: 7px 8px; border-radius: 7px; border: 1px solid transparent; cursor: pointer;
@@ -1654,6 +1705,39 @@ MONITOR_HTML = r"""<!doctype html>
   .conv-item-sub { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
 
   .main-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+  .mode-tabs { margin: 4px 14px 8px; display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); align-self: flex-start; width: min(380px, calc(100% - 28px)); border-radius: 999px; background: var(--panel); padding: 3px; flex: none; }
+  .mode-tabs button { justify-content: center; border: 0; border-radius: 999px; padding: 6px 4px; background: transparent; color: var(--muted); }
+  .mode-tabs button[aria-pressed="true"] { background: var(--surface); color: var(--fg); font-weight: 600; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .app-shell:not([data-mode="feed"]) #progressPanel { display: none; }
+  .ide-view { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 0 14px 10px; gap: 8px; overflow: auto; }
+  .ide-card { padding: 10px; border: 1px solid var(--border); border-radius: 16px; background: var(--card); }
+  .ide-row, .prompt-head, .prompt-input-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .ide-row input, #promptNoteInput { min-width: 0; flex: 1; background: var(--surface); }
+  .ide-toolbar, .prompt-input-row { flex-wrap: nowrap; }
+  .ide-toolbar button, .panel-chip { border-radius: 999px; }
+  .ide-list-card { flex: 1; min-height: 72px; overflow: auto; }
+  .ide-list-card, #ideEditorArea, #terminalJobsHost { scrollbar-width: thin; }
+  #filesView.editor-open .ide-list-card { flex: 0 1 auto; max-height: 230px; }
+  .ide-entry { display: flex; align-items: center; min-width: 0; gap: 5px; border-radius: 10px; }
+  .ide-entry:hover { background: var(--card-hover); }
+  .ide-entry .ide-name { min-width: 0; flex: 1; justify-content: flex-start; text-align: left; }
+  .ide-entry .ide-name span, .ide-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ide-meta, .ide-empty { color: var(--muted); font-size: 11.5px; }
+  .ide-empty { padding: 10px 4px; }
+  .ide-editor { flex: 1; min-height: 170px; display: flex; flex-direction: column; gap: 6px; }
+  .ide-file-name { flex: 1 1 110px; }
+  #ideEditorArea { width: 100%; flex: 1; min-height: 110px; resize: none; padding: 10px; border-radius: 10px; background: var(--code-bg); font: 12px/1.55 Consolas, monospace; tab-size: 4; }
+  .term-quick { margin-top: 6px; }
+  #terminalJobsHost { flex: 1; min-height: 0; overflow: auto; }
+  #terminalJobsHost .job-section { margin: 0; }
+  #terminalJobsHost .job-section > summary { display: none; }
+  #terminalJobsHost .job-card { padding: 10px; border-radius: 16px; }
+  #terminalJobsHost .job-console pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #promptBasket { flex: none; margin: 6px 14px 12px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 20px; background: var(--surface); box-shadow: 0 6px 24px rgba(15,23,42,.08); }
+  .prompt-head { justify-content: space-between; }
+  .prompt-chips { display: flex; flex-wrap: wrap; gap: 4px; max-height: 68px; overflow: auto; margin: 4px 0 6px; }
+  .prompt-chips button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: block; border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink); }
+  .prompt-input-row input, .prompt-input-row button { border-radius: 999px; }
   .conv-toolbar {
     padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--border);
     display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
@@ -1718,22 +1802,21 @@ MONITOR_HTML = r"""<!doctype html>
   .progress-step.skipped { color: var(--muted); opacity: .75; }
   .progress-step .pulse { margin-right: 0; flex-shrink: 0; }
 
-  .workspace { position: relative; }
   .inspector {
     width: 430px; flex-shrink: 0; min-width: 0; border-left: 1px solid var(--border); background: var(--panel);
     display: flex; flex-direction: column; overflow: hidden;
   }
   .workspace.inspector-closed .inspector { display: none; }
-  .inspector-tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .inspector-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 4px; gap: 2px; flex-shrink: 0; }
   .inspector-tab {
-    border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted);
-    justify-content: center; padding: 7px 3px; font-size: 11.5px;
+    border: 0; border-radius: 999px; background: transparent; color: var(--muted);
+    justify-content: center; padding: 6px 3px; font-size: 11.5px;
   }
-  .inspector-tab:hover { background: var(--card); border-color: var(--border); }
-  .inspector-tab.active { color: var(--accent); border-bottom-color: var(--accent); background: var(--accent-soft); font-weight: 650; }
+  .inspector-tab:hover { background: var(--card-hover); }
+  .inspector-tab.active { color: var(--accent-ink); background: var(--accent-soft); font-weight: 650; }
   .inspector-tab .tab-count { font-size: 10px; opacity: .8; }
   .inspector-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
-  .inspector-section { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
+  .inspector-section { border: 1px solid var(--border); border-radius: 14px; background: var(--surface); overflow: hidden; }
   .section-head {
     display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;
     background: var(--card); border-bottom: 1px solid var(--border); font-weight: 650;
@@ -1794,12 +1877,12 @@ MONITOR_HTML = r"""<!doctype html>
   .card-url { color: var(--accent); font-size: 11px; word-break: break-all; }
   .error-list { margin: 0; padding-left: 16px; color: var(--err); font-size: 11px; max-height: 120px; overflow: auto; }
   .subagent-output { max-height: 210px; min-height: 70px; font-size: 10.8px; }
-  .toast.success { background: var(--ok); }
-  .toast.error { background: var(--err); }
+  .toast.success { color: var(--ok); }
+  .toast.error { color: var(--err); }
 
   @media (max-width: 1079px) {
     .inspector {
-      position: absolute; top: 0; right: 0; bottom: 0; width: min(430px, 100vw); z-index: 30;
+      position: absolute; top: 46px; right: 0; bottom: 0; width: min(430px, 100%); z-index: 30;
       box-shadow: -12px 0 32px rgba(0,0,0,.32);
     }
   }
@@ -1809,11 +1892,11 @@ MONITOR_HTML = r"""<!doctype html>
 
   /* Turn Group Card */
   .turn-card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 9px; overflow: hidden;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px; overflow: hidden;
   }
   .turn-card.running { border-color: var(--run); }
   .turn-head {
-    padding: 7px 10px; background: var(--card); border-bottom: 1px solid var(--border);
+    padding: 9px 12px; background: var(--card); border-bottom: 1px solid var(--border);
     display: flex; flex-direction: column; gap: 3px; cursor: pointer;
   }
   .turn-head:hover { background: var(--card-hover); }
@@ -1848,8 +1931,8 @@ MONITOR_HTML = r"""<!doctype html>
     font-family: Consolas, "Cascadia Mono", monospace;
   }
   .toast {
-    position: fixed; bottom: 12px; right: 12px; background: var(--accent); color: #fff;
-    padding: 6px 12px; border-radius: 7px; font-size: 12px; font-weight: 600; box-shadow: var(--shadow);
+    position: fixed; bottom: 12px; right: 12px; background: var(--surface); color: var(--fg);
+    padding: 6px 12px; border: 1px solid var(--border); border-radius: 12px; font-size: 12px; font-weight: 600; box-shadow: var(--shadow);
     opacity: 0; pointer-events: none; transition: opacity .18s; z-index: 99;
   }
   .toast.show { opacity: 1; }
@@ -1865,6 +1948,10 @@ const store = {
   items: [],
   jobs: [],
   settings: { tool_profile: 'all', desktop_enabled: true, science_available: false },
+  dock: { docked: false, magnetic_follow: false, auto_companion: true, preset: 'left_75', ratio: .75, gemini_side: 'left' },
+  dockBusy: false,
+  promptClips: [],
+  promptNote: '',
   progress: { focus: '', steps: [], conv_id: null, updated_at: null },
   checkpoints: [],
   artifacts: [],
@@ -1893,6 +1980,36 @@ function fmtMs(ms) {
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+const UI_ICONS = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  pip: '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="11" y="11" width="7" height="5" rx="1"/>',
+  prefs: '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5" fill="var(--surface)"/><circle cx="15" cy="17" r="2.5" fill="var(--surface)"/>',
+  split: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/>',
+  link: '<path d="m10 14 4-4m-6 7-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m2 4a3 3 0 0 0 4 0l4-4a3 3 0 0 0-4-4l-1 1"/>',
+  swap: '<path d="M4 8h15m-4-4 4 4-4 4M20 16H5m4-4-4 4 4 4"/>',
+  feed: '<path d="m13 2-8 12h6l-1 8 9-12h-6l1-8Z"/>',
+  files: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  terminal: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+  inspect: '<path d="M5 4h14v16H5zM9 8h6m-6 4h6m-6 4h4"/>',
+  route: '<path d="M6 18h3a3 3 0 0 0 3-3V6m-3 3 3-3 3 3m-3 6a3 3 0 0 0 3 3h3"/>',
+  shield: '<path d="M12 3 5 6v5c0 4 3 7 7 10 4-3 7-6 7-10V6Z"/>',
+  bell: '<path d="M5 17h14l-2-3v-3a5 5 0 0 0-10 0v3Zm5 3h4"/>',
+  check: '<path d="M5 12l4 4L19 6"/>',
+  browser: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18m-13 5h5"/>',
+  agents: '<circle cx="12" cy="7" r="3"/><path d="M6 19v-2a6 6 0 0 1 12 0v2M3 16h2m14 0h2"/>',
+};
+
+function uiIcon(name) {
+  return `<svg class="mono-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${UI_ICONS[name]}</svg>`;
+}
+
+function formatRatioLabel(pct, side) {
+  const left = side === 'right' ? 100 - pct : pct;
+  const right = 100 - left;
+  const ratios = { 20: '1:4', 25: '1:3', 33: '1:2', 34: '1:2', 50: '1:1', 66: '2:1', 67: '2:1', 75: '3:1', 80: '4:1' };
+  return ratios[left] ? `${ratios[left]} · ${left}/${right}` : `左${left}:右${right}`;
 }
 
 async function apiPost(path, body = {}) {
@@ -1950,6 +2067,8 @@ function upsertArtifact(artifact) {
 function applyRuntimeEvent(msg) {
   if (msg.type === 'settings') {
     store.settings = msg.settings || msg.payload?.settings || store.settings;
+  } else if (msg.type === 'dock') {
+    store.dock = msg.dock || store.dock;
   } else if (msg.type === 'progress') {
     store.progress = msg.progress || store.progress;
   } else if (msg.type === 'checkpoints') {
@@ -1968,7 +2087,7 @@ function applyRuntimeEvent(msg) {
       const artifact = msg.artifact || store.artifacts[0];
       if (artifact?.artifact_id) {
         store.selectedArtifactId = artifact.artifact_id;
-        store.inspectorOpen = true;
+        if (msg.type === 'artifact_focus' || window.innerWidth >= 1080) store.inspectorOpen = true;
         store.inspectorTab = 'artifacts';
       }
     }
@@ -2125,8 +2244,22 @@ class HudView {
     this.artifactPreviewAttempts = new Set();
     this.revertConfirm = null;
     this.inspectorSignature = '';
+    this.mode = 'feed';
+    this.narrow = doc.defaultView.innerWidth < 1080;
+    this.draggingRatio = null;
+    this.ideCurrentDir = null;
+    this.termHistory = [];
+    this.termHistoryIndex = 0;
     this.mountShell();
     this.doc.defaultView.addEventListener('focus', clearNotifications);
+    this.doc.defaultView.addEventListener('resize', () => {
+      const narrow = this.doc.defaultView.innerWidth < 1080;
+      if (!this.isPip && narrow !== this.narrow) {
+        this.narrow = narrow;
+        if (narrow) store.inspectorOpen = false;
+        this.render();
+      }
+    });
   }
 
   effectiveConvId(visibleConvs) {
@@ -2156,29 +2289,48 @@ class HudView {
   mountShell() {
     const root = this.doc.getElementById('appRoot');
     root.innerHTML = `
-      <div class="app-shell">
+      <div class="app-shell" data-mode="feed">
         <div class="topbar">
           <div class="top-row">
-            <div class="brand">
-              <span id="connDot" class="dot"></span>
-              <span>Gemini MCP 实时工作台</span>
+            <div class="brand" title="Gemini MCP 实时工作台">
+              <svg class="brand-sparkle" viewBox="0 0 24 24" aria-hidden="true">
+                <defs><linearGradient id="brandGradient" x2="1" y2="1"><stop stop-color="#3B82F6"/><stop offset=".5" stop-color="#7C5CFA"/><stop offset="1" stop-color="#E06377"/></linearGradient></defs>
+                <path fill="url(#brandGradient)" d="M12 1.5C13.2 7.5 16.5 10.6 22.5 12c-6 1-9.2 4.3-10.5 10.5C10.7 16.3 7.3 13 1.5 12 7.4 10.6 10.6 7.2 12 1.5Z"/>
+              </svg>
+              <span>工作台</span><span id="connDot" class="dot" title="工作台连接状态"></span>
             </div>
             <div class="top-actions">
-              <button data-act="new-conv" title="切分一个新对话（在 Gemini 新开聊天时点一下）">➕ 新对话</button>
-              <button id="lockModeBtn" data-act="toggle-lock" title="把后续所有 Gemini 工具调用固定归入当前选中对话">🎯 自动分流</button>
-              <select id="profileSelect" data-act="set-profile" title="动态切换暴露给 Gemini 的工具集，节省上下文" aria-label="工具场景档位">
-                <option value="all">🧰 全能模式</option>
-                <option value="coding">💻 极速编程</option>
-                <option value="office_research">🔬 科研办公</option>
-                <option value="automation">🤖 网页/桌面自动化</option>
-              </select>
-              <button id="desktopToggleBtn" data-act="toggle-desktop" title="暂停或恢复桌面无障碍操控">🛡️ UIA开启</button>
-              ${this.isPip ? '' : '<button id="inspectorToggleBtn" data-act="toggle-inspector" aria-pressed="false" title="展开或收起右侧审查栏">📐 审查栏</button>'}
-              <button id="toggleVerifyBtn" class="ghost" data-act="toggle-verify" title="显示或隐藏系统连接自检记录" style="display:none">🧪</button>
-              <button id="notifyBtn" class="ghost" data-act="toggle-notify" aria-pressed="false" title="任务和多步骤操作完成提醒">🔔</button>
-              ${this.isPip ? '' : '<button data-act="open-pip" class="primary" title="弹出置顶悬浮小窗（支持完整按对话分类操作）">📌 置顶悬浮窗</button>'}
+              <button class="masthead-btn" data-act="new-conv" title="新建对话分组">${uiIcon('plus')}新对话</button>
+              ${this.isPip ? '' : `<button class="masthead-btn" data-act="open-pip" title="弹出置顶悬浮小窗">${uiIcon('pip')}置顶小窗</button>`}
+              <details class="prefs-popover">
+                <summary>${uiIcon('prefs')}偏好</summary>
+                <div class="prefs-panel">
+                  <label>工具场景档位<select id="profileSelect" data-act="set-profile">
+                    <option value="all">全能模式</option><option value="coding">极速编程</option>
+                    <option value="office_research">科研办公</option><option value="automation">网页与桌面自动化</option>
+                  </select></label>
+                  <button class="ghost" id="lockModeBtn" data-act="toggle-lock">${uiIcon('route')}智能自动分流</button>
+                  <button class="ghost" id="desktopToggleBtn" data-act="toggle-desktop">${uiIcon('shield')}桌面控制</button>
+                  <button class="ghost" id="notifyBtn" data-act="toggle-notify" aria-pressed="false">${uiIcon('bell')}完成提醒</button>
+                  <button class="ghost" id="autoCompanionBtn" data-act="toggle-auto-companion" aria-pressed="true">${uiIcon('split')}随 Gemini 自动弹出 (3:1)</button>
+                  ${this.isPip ? '' : `<button class="ghost" id="inspectorToggleBtn" data-act="toggle-inspector" aria-pressed="false">${uiIcon('inspect')}审查栏</button>`}
+                  <button class="ghost" id="toggleVerifyBtn" data-act="toggle-verify" title="显示或隐藏系统连接自检记录" hidden>${uiIcon('check')}连接自检</button>
+                </div>
+              </details>
             </div>
           </div>
+          ${this.isPip ? '' : `<div class="dock-strip" role="group" aria-label="双窗贴靠">
+            <div class="dock-controls">
+              <button id="dockFollowBtn" data-act="dock-follow" aria-pressed="false" title="同步双窗最小化与恢复">${uiIcon('link')}联动</button>
+              <button id="dockSwapBtn" data-act="dock-swap" aria-label="左右互换" title="左右互换 Gemini 与工作台位置">${uiIcon('swap')}</button>
+            </div>
+            <div class="dock-ratio">
+              <span class="bound-tag" title="Gemini 宽度比例下限 25% (1:3)">25%</span>
+              <input id="dockRatioSlider" data-act="dock-ratio" type="range" min="25" max="80" step="1" value="75" aria-label="双窗分屏比例滑块（下限25% 上限80%）">
+              <span class="bound-tag" title="Gemini 宽度比例上限 80% (4:1)">80%</span>
+              <button id="dockRatioBadge" data-act="dock-reset-31" title="当前左:右比例（点击复位 3:1）">3:1 · 75/25</button>
+            </div>
+          </div>`}
           <div id="focusBanner" class="focus-banner">
             <div id="focusText" class="focus-main">空闲待命 · 等待 Gemini Desktop 调用工具…</div>
             <div id="focusTimer" style="font-size:11.5px;color:var(--muted);white-space:nowrap;"></div>
@@ -2190,29 +2342,77 @@ class HudView {
         <div class="workspace">
           <aside class="sidebar">
             <div class="side-head">
-              <button data-act="select-conv" data-cid="__all__" style="flex:1;justify-content:center;">🗂️ 全部对话汇总</button>
-              <button data-act="new-conv" title="新建对话分组">➕</button>
+              <button data-act="select-conv" data-cid="__all__" style="flex:1;justify-content:center;">${uiIcon('files')}全部对话</button>
+              <button data-act="new-conv" title="新建对话分组" aria-label="新建对话分组">${uiIcon('plus')}</button>
             </div>
             <div id="sideConvList" class="conv-list"></div>
           </aside>
 
           <section class="main-pane">
+            ${this.isPip ? '' : `<nav class="mode-tabs" aria-label="工作区视图">
+              ${[['feed','feed','动态'], ['files','files','文件'], ['terminal','terminal','终端'], ['inspector','inspect','审查']]
+                .map(([mode, icon, label]) => `<button data-act="ide-mode" data-mode="${mode}" aria-pressed="false">${uiIcon(icon)}${label}</button>`).join('')}
+            </nav>`}
             <div id="convToolbar" class="conv-toolbar"></div>
-            <div class="feed">
+            <div id="activityView" class="feed">
               <details id="jobSection" class="job-section" open hidden>
                 <summary id="jobTitle">⚙️ 后台长任务</summary>
                 <div id="jobList" class="job-list"></div>
               </details>
               <div id="feedPane" class="activity-feed"></div>
             </div>
+            ${this.isPip ? '' : `
+            <section id="filesView" class="ide-view" hidden aria-label="文件浏览与编辑">
+              <div class="ide-card">
+                <div class="ide-row ide-toolbar">
+                  <button id="ideParentBtn" data-act="ide-parent" title="上一级目录" aria-label="上一级目录">↑</button>
+                  <input id="idePathInput" list="ideRoots" placeholder="输入本地目录路径…" aria-label="本地目录" spellcheck="false">
+                  <datalist id="ideRoots"></datalist>
+                  <button data-act="ide-go">跳转</button>
+                  <button data-act="ide-refresh" title="刷新目录" aria-label="刷新目录">↻</button>
+                </div>
+                <button class="ghost" data-act="ide-use-conv-ws">当前对话目录</button>
+              </div>
+              <div class="ide-card ide-list-card"><div id="ideEntries"></div></div>
+              <div id="ideEditor" class="ide-card ide-editor" hidden>
+                <div class="ide-row">
+                  <strong id="ideFileName" class="ide-file-name"></strong>
+                  <button id="ideSaveBtn" data-act="ide-save" title="保存 (Ctrl+S)">保存</button>
+                  <button data-act="ide-clip-selection" title="引用选中行或全文">引用内容</button>
+                  <button class="ghost" data-act="ide-close-file" title="关闭编辑器" aria-label="关闭编辑器">✕</button>
+                </div>
+                <textarea id="ideEditorArea" aria-label="文件文本" spellcheck="false"></textarea>
+              </div>
+            </section>
+            <section id="terminalView" class="ide-view" hidden aria-label="PowerShell 终端">
+              <div class="ide-card">
+                <label class="ide-row ide-meta">工作目录 <input id="termCwdInput" placeholder="本地工作目录" spellcheck="false"></label>
+                <div class="ide-row ide-toolbar term-quick">
+                  <input id="termCmdInput" placeholder="输入 PowerShell 命令后回车运行…" aria-label="PowerShell 命令" spellcheck="false">
+                  <button id="termRunBtn" class="primary" data-act="ide-run-cmd">▶ 运行</button>
+                </div>
+                <div class="ide-row term-quick">
+                  ${['git status --short', 'Get-ChildItem', 'python --version'].map(command => `<button class="ghost panel-chip" data-act="ide-quick-cmd" data-command="${command}">${command}</button>`).join('')}
+                </div>
+              </div>
+              <div id="terminalJobsHost"><div id="terminalEmpty" class="ide-empty">命令输出将显示在这里</div></div>
+            </section>`}
+            <section id="promptBasket" hidden aria-label="提示词组装栏">
+              <div class="prompt-head"><strong id="clipCount"></strong><button class="ghost" data-act="clip-clear">清空</button></div>
+              <div id="promptChips" class="prompt-chips"></div>
+              <div class="prompt-input-row">
+                <input id="promptNoteInput" placeholder="补一句给 Gemini 的要求（可留空）…" aria-label="给 Gemini 的要求">
+                <button class="primary" data-act="clip-copy" title="复制指令，然后到 Gemini 手动粘贴">复制指令</button>
+              </div>
+            </section>
           </section>
           ${this.isPip ? '' : `
           <aside id="inspectorPanel" class="inspector" aria-label="审查面板">
             <div class="inspector-tabs" role="tablist">
-              <button class="inspector-tab" data-act="inspector-tab" data-tab="artifacts" role="tab">✨ 预览 <span class="tab-count" id="artifactTabCount">0</span></button>
-              <button class="inspector-tab" data-act="inspector-tab" data-tab="checkpoints" role="tab">🔀 变更 <span class="tab-count" id="checkpointTabCount">0</span></button>
-              <button class="inspector-tab" data-act="inspector-tab" data-tab="browser" role="tab">🌐 浏览器 <span class="tab-count" id="browserTabCount">0</span></button>
-              <button class="inspector-tab" data-act="inspector-tab" data-tab="subagents" role="tab">🤖 子智能体 <span class="tab-count" id="subagentTabCount">0</span></button>
+              <button class="inspector-tab" data-act="inspector-tab" data-tab="artifacts" role="tab">${uiIcon('inspect')}预览 <span class="tab-count" id="artifactTabCount">0</span></button>
+              <button class="inspector-tab" data-act="inspector-tab" data-tab="checkpoints" role="tab">${uiIcon('route')}变更 <span class="tab-count" id="checkpointTabCount">0</span></button>
+              <button class="inspector-tab" data-act="inspector-tab" data-tab="browser" role="tab">${uiIcon('browser')}浏览器 <span class="tab-count" id="browserTabCount">0</span></button>
+              <button class="inspector-tab" data-act="inspector-tab" data-tab="subagents" role="tab">${uiIcon('agents')}子智能体 <span class="tab-count" id="subagentTabCount">0</span></button>
             </div>
             <div id="inspectorBody" class="inspector-body"></div>
           </aside>`}
@@ -2221,7 +2421,10 @@ class HudView {
       <div id="hudToast" class="toast"></div>
     `;
 
-    root.addEventListener('click', ev => this.handleClick(ev));
+    root.addEventListener('click', ev => {
+      if (!ev.target.closest('.prefs-popover')) root.querySelector('.prefs-popover').open = false;
+      this.handleClick(ev);
+    });
     root.addEventListener('toggle', ev => {
       if (!ev.target.matches('details.step')) return;
       const id = Number(ev.target.dataset.id);
@@ -2232,6 +2435,13 @@ class HudView {
       if (ev.target.id === 'searchBox') {
         this.search = ev.target.value;
         this.renderFeedOnly();
+      } else if (ev.target.id === 'dockRatioSlider') {
+        this.draggingRatio = Number(ev.target.value);
+        this.renderDockRatio();
+      } else if (ev.target.id === 'ideEditorArea') {
+        this.renderEditor();
+      } else if (ev.target.id === 'promptNoteInput') {
+        store.promptNote = ev.target.value;
       }
     });
     root.addEventListener('keydown', ev => {
@@ -2240,9 +2450,26 @@ class HudView {
       } else if (ev.target.id === 'renameInput' && ev.key === 'Escape') {
         this.inlineMode = null;
         this.render();
+      } else if (ev.target.id === 'idePathInput' && ev.key === 'Enter') {
+        ev.preventDefault();
+        this.runWorkbenchAction('ide-go');
+      } else if (ev.target.id === 'ideEditorArea' && ev.ctrlKey && ev.key.toLowerCase() === 's') {
+        ev.preventDefault();
+        this.runWorkbenchAction('ide-save');
+      } else if (ev.target.id === 'termCmdInput' && !ev.isComposing) {
+        this.handleTerminalKey(ev);
+      } else if (ev.key === 'Escape' && root.querySelector('.prefs-popover').open) {
+        root.querySelector('.prefs-popover').open = false;
+        root.querySelector('.prefs-popover summary').focus();
       }
     });
     root.addEventListener('change', async ev => {
+      if (ev.target.id === 'dockRatioSlider') {
+        const ratio = Number(ev.target.value) / 100;
+        this.draggingRatio = null;
+        await this.applyDockRatio(ratio);
+        return;
+      }
       const profile = ev.target.closest('select[data-act="set-profile"]');
       if (profile) {
         try {
@@ -2271,6 +2498,329 @@ class HudView {
           .then(() => this.toast('已移动该轮操作'));
       }
     });
+  }
+
+  renderDockRatio() {
+    const slider = this.doc.getElementById('dockRatioSlider');
+    if (!slider) return;
+    const pct = this.draggingRatio ?? Math.round(100 * (this.pendingRatio ?? store.dock.ratio));
+    const side = this.pendingSide ?? store.dock.gemini_side;
+    slider.disabled = store.dockBusy;
+    if (this.draggingRatio == null) slider.value = pct;
+    const label = formatRatioLabel(pct, side);
+    slider.setAttribute('aria-valuetext', label);
+    this.doc.getElementById('dockRatioBadge').textContent = label;
+  }
+
+  applyDockRatio(ratio, geminiSide) {
+    return this.updateDock({
+      action: store.dock.docked ? 'snap' : 'set_ratio', ratio, gemini_side: geminiSide, auto_launch: false,
+      magnetic_follow: store.dock.magnetic_follow,
+    });
+  }
+
+  async updateDock(body) {
+    if (store.dockBusy) return;
+    store.dockBusy = true;
+    this.pendingRatio = body.ratio;
+    this.pendingSide = body.gemini_side;
+    renderAllViews();
+    try {
+      const res = await apiPost('/api/dock', body);
+      if (!res.ok) {
+        this.toast(res.error || '双窗贴靠操作失败', 'error');
+        return;
+      }
+      store.dock = res.dock;
+      const messages = {
+        snap: body.ratio != null ? '双窗比例已调整' : 'Gemini 与工作台已并排',
+        set_ratio: store.dock.docked ? '双窗比例已调整' : '双窗比例已保存',
+        swap_side: '已互换 Gemini 与工作台位置',
+        set_auto_companion: store.dock.auto_companion ? '已开启随 Gemini 自动弹出' : '已关闭随 Gemini 自动弹出',
+        set_follow: store.dock.docked ? '已开启双窗磁吸联动' : '磁吸联动已启用，打开两扇窗口后可并排合体',
+        undock: '已解除双窗磁吸联动',
+      };
+      this.toast(messages[body.action], 'success');
+    } catch {
+      this.toast('无法连接工作台，双窗贴靠操作失败', 'error');
+    } finally {
+      store.dockBusy = false;
+      this.pendingRatio = this.pendingSide = null;
+      renderAllViews();
+    }
+  }
+
+  currentConversation() {
+    const id = this.effectiveConvId(this.getVisibleConvs());
+    return store.conversations.find(conv => conv.id === id);
+  }
+
+  async ideRequest(action, body = {}) {
+    const result = await apiPost('/api/ide/' + action, { conv_id: this.currentConversation()?.id, ...body });
+    if (!result.ok) throw new Error(result.error || '本地工作台操作失败');
+    return result;
+  }
+
+  async changeMode(mode) {
+    if (mode === 'inspector') {
+      store.inspectorOpen = this.narrow || !store.inspectorOpen;
+      this.render();
+      return;
+    }
+    this.mode = mode;
+    if (this.narrow) store.inspectorOpen = false;
+    this.render();
+    if (mode === 'files' && this.ideCurrentDir == null) {
+      const roots = await this.ideRequest('roots');
+      this.doc.getElementById('ideRoots').innerHTML = roots.roots.map(path => `<option value="${esc(path)}"></option>`).join('');
+      if (this.mode === 'files' && this.ideCurrentDir == null) {
+        await this.loadIdeDirectory(roots.workspace_hint || roots.default_path);
+      }
+    } else if (mode === 'terminal') {
+      const input = this.doc.getElementById('termCwdInput');
+      if (input.value && input.value !== this.termDefaultCwd) return;
+      const roots = this.ideCurrentDir ? null : await this.ideRequest('roots');
+      if (input.value && input.value !== this.termDefaultCwd) return;
+      this.termDefaultCwd = this.ideCurrentDir || roots?.workspace_hint || roots?.default_path || '';
+      input.value = this.termDefaultCwd;
+    }
+  }
+
+  async loadIdeDirectory(path, offset = 0) {
+    const entries = this.doc.getElementById('ideEntries');
+    const request = (this.ideListRequest || 0) + 1;
+    this.ideListRequest = request;
+    entries.setAttribute('aria-busy', 'true');
+    try {
+      const data = await this.ideRequest('list', { path, offset });
+      if (this.ideListRequest !== request) return;
+      this.ideEntries = offset ? [...this.ideEntries, ...data.entries] : data.entries;
+      this.ideCurrentDir = data.absolute_path;
+      this.ideParent = data.parent;
+      this.ideNextOffset = data.next_offset;
+      this.doc.getElementById('idePathInput').value = data.absolute_path;
+      this.renderIdeEntries();
+    } catch (error) {
+      if (this.ideListRequest === request) throw error;
+    } finally {
+      if (this.ideListRequest === request) entries.removeAttribute('aria-busy');
+    }
+  }
+
+  renderIdeEntries() {
+    this.doc.getElementById('ideParentBtn').disabled = this.ideParent == null;
+    const entries = [...this.ideEntries].sort((a, b) =>
+      Number(!['directory', 'drive'].includes(a.kind)) - Number(!['directory', 'drive'].includes(b.kind))
+      || a.name.localeCompare(b.name, 'zh-CN', { sensitivity: 'base', numeric: true }));
+    const rows = entries.map(entry => {
+      if (!entry.path) return `<div class="ide-entry ide-meta">${esc(entry.name)} · 不可访问</div>`;
+      const isFile = entry.kind === 'file';
+      const selected = this.ideFile?.path === entry.path;
+      const size = entry.size < 1024 ? `${entry.size} B` : entry.size < 1048576
+        ? `${(entry.size / 1024).toFixed(1)} KB` : `${(entry.size / 1048576).toFixed(1)} MB`;
+      return `<div class="ide-entry">
+        <button class="ghost ide-name${selected ? ' active-lock' : ''}" data-act="${isFile ? 'ide-open-file' : 'ide-open-dir'}"
+          data-path="${esc(entry.path)}" title="${esc(entry.name)}">${isFile ? '📄' : '📁'} <span>${esc(entry.name)}</span></button>
+        ${isFile ? `<span class="ide-meta">${size}</span>` : ''}
+        <button class="ghost" data-act="clip-path" data-path="${esc(entry.path)}" title="加入提示词">引用</button>
+      </div>`;
+    }).join('');
+    this.doc.getElementById('ideEntries').innerHTML = (rows || '<div class="ide-empty">此目录没有可显示的条目</div>')
+      + (this.ideNextOffset == null ? '' : '<button class="ghost" data-act="ide-more">加载更多</button>');
+  }
+
+  canReplaceEditor() {
+    if (this.ideSaving || this.ideReading) return false;
+    return !this.ideFile || this.doc.getElementById('ideEditorArea').value === this.ideFile.baseline
+      || this.doc.defaultView.confirm('此文件有未保存的改动。放弃改动？');
+  }
+
+  async openIdeFile(path) {
+    if (this.ideFile?.path === path || !this.canReplaceEditor()) return;
+    const editor = this.doc.getElementById('ideEditorArea');
+    this.ideReading = true;
+    editor.disabled = true;
+    this.renderEditor();
+    try {
+      const data = await this.ideRequest('read', { path });
+      const newline = data.text.includes('\r\n') && !data.text.replaceAll('\r\n', '').includes('\n') ? '\r\n' : '\n';
+      editor.value = data.text;
+      this.ideFile = { ...data, baseline: editor.value, newline };
+      this.renderIdeEntries();
+      if (data.truncated) this.toast('仅显示文件前部。此预览为只读。');
+    } finally {
+      this.ideReading = false;
+      editor.disabled = false;
+      this.renderEditor();
+    }
+    if (this.mode === 'files') editor.focus();
+  }
+
+  renderEditor() {
+    const file = this.ideFile;
+    const editor = this.doc.getElementById('ideEditorArea');
+    this.doc.getElementById('ideEditor').hidden = !file;
+    this.doc.getElementById('filesView').classList.toggle('editor-open', Boolean(file));
+    if (!file) return;
+    const dirty = editor.value !== file.baseline;
+    const name = this.doc.getElementById('ideFileName');
+    name.textContent = (file.path.split(/[\\/]/).pop() || file.path) + (dirty ? ' *' : '') + (file.truncated ? ' · 只读' : '');
+    name.title = file.path;
+    editor.readOnly = file.truncated;
+    this.doc.getElementById('ideSaveBtn').disabled = !dirty || file.truncated || Boolean(this.ideReading || this.ideSaving);
+  }
+
+  async saveIdeFile() {
+    const file = this.ideFile;
+    const value = this.doc.getElementById('ideEditorArea').value;
+    if (!file || file.truncated || value === file.baseline || this.ideSaving || this.ideReading) return;
+    this.ideSaving = true;
+    this.renderEditor();
+    try {
+      const saved = await this.ideRequest('write', {
+        path: file.path, text: value.replaceAll('\n', file.newline), expected_sha256: file.sha256,
+      });
+      file.sha256 = saved.sha256;
+      file.baseline = value;
+      this.toast('文件已保存', 'success');
+    } finally {
+      this.ideSaving = false;
+      this.renderEditor();
+    }
+  }
+
+  handleTerminalKey(ev) {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      this.runWorkbenchAction('ide-run-cmd');
+    } else if ((ev.key === 'ArrowUp' || ev.key === 'ArrowDown') && this.termHistory.length) {
+      ev.preventDefault();
+      if (this.termHistoryIndex === this.termHistory.length && ev.key === 'ArrowUp') this.termDraft = ev.target.value;
+      const delta = ev.key === 'ArrowUp' ? -1 : 1;
+      this.termHistoryIndex = Math.max(0, Math.min(this.termHistory.length, this.termHistoryIndex + delta));
+      ev.target.value = this.termHistory[this.termHistoryIndex] ?? this.termDraft ?? '';
+    }
+  }
+
+  async runTerminal() {
+    const input = this.doc.getElementById('termCmdInput');
+    const cwd = this.doc.getElementById('termCwdInput');
+    const run = this.doc.getElementById('termRunBtn');
+    const command = input.value.trim();
+    if (run.disabled) return;
+    if (!command) throw new Error('请输入要执行的命令。');
+    run.disabled = true;
+    try {
+      const result = await this.ideRequest('terminal', { command, cwd: cwd.value.trim() });
+      applyJob(result.job);
+      if (this.termHistory.at(-1) !== command) this.termHistory = [...this.termHistory, command].slice(-100);
+      this.termHistoryIndex = this.termHistory.length;
+      this.termDraft = '';
+      if (!cwd.value) cwd.value = result.cwd;
+      if (input.value.trim() === command) input.value = '';
+    } finally {
+      run.disabled = false;
+    }
+  }
+
+  addPromptClip(label, detail = '', text = '') {
+    if (!store.promptClips.some(clip => clip.label === label && clip.detail === detail && clip.text === text)) {
+      store.promptClips.push({ label, detail, text });
+    }
+    for (const view of store.views) view.renderPromptBasket();
+  }
+
+  renderPromptBasket() {
+    const basket = this.doc.getElementById('promptBasket');
+    basket.hidden = !store.promptClips.length;
+    this.doc.getElementById('clipCount').textContent = `已选上下文 (${store.promptClips.length})`;
+    const chips = this.doc.getElementById('promptChips');
+    const html = store.promptClips.map((clip, index) => `<button data-act="clip-remove" data-index="${index}"
+      title="移除 ${esc(clip.label)}">${esc(clip.label)} ×</button>`).join('');
+    if (chips.innerHTML !== html) chips.innerHTML = html;
+    const note = this.doc.getElementById('promptNoteInput');
+    if (note.value !== store.promptNote) note.value = store.promptNote;
+  }
+
+  async runWorkbenchAction(action, button, stepEl) {
+    try {
+      switch (action) {
+        case 'ide-mode': await this.changeMode(button.dataset.mode); break;
+        case 'ide-go': await this.loadIdeDirectory(this.doc.getElementById('idePathInput').value.trim()); break;
+        case 'ide-parent': if (this.ideParent != null) await this.loadIdeDirectory(this.ideParent); break;
+        case 'ide-refresh': await this.loadIdeDirectory(this.ideCurrentDir ?? ''); break;
+        case 'ide-more': if (this.ideNextOffset != null) await this.loadIdeDirectory(this.ideCurrentDir, this.ideNextOffset); break;
+        case 'ide-use-conv-ws': {
+          const path = this.currentConversation()?.workspace_hint;
+          if (!path) throw new Error('当前对话暂无工作目录。');
+          await this.loadIdeDirectory(path);
+          break;
+        }
+        case 'ide-open-dir': await this.loadIdeDirectory(button.dataset.path); break;
+        case 'ide-open-file': await this.openIdeFile(button.dataset.path); break;
+        case 'ide-save': await this.saveIdeFile(); break;
+        case 'ide-close-file':
+          if (this.canReplaceEditor()) {
+            this.ideFile = null;
+            this.doc.getElementById('ideEditorArea').value = '';
+            this.renderEditor();
+            this.renderIdeEntries();
+          }
+          break;
+        case 'ide-clip-selection': {
+          const editor = this.doc.getElementById('ideEditorArea');
+          const path = this.ideFile.path;
+          const hasSelection = editor.selectionStart !== editor.selectionEnd;
+          const start = hasSelection ? editor.selectionStart : 0;
+          const end = hasSelection ? editor.selectionEnd : editor.value.length;
+          const text = editor.value.slice(start, end);
+          const first = editor.value.slice(0, start).split('\n').length;
+          const last = Math.max(first, editor.value.slice(0, Math.max(start, end - 1)).split('\n').length);
+          const range = `L${first}-L${last}`;
+          this.addPromptClip(`${path.split(/[\\/]/).pop()} ${range}`, `${path} (${range})`, text);
+          break;
+        }
+        case 'ide-quick-cmd': {
+          const input = this.doc.getElementById('termCmdInput');
+          input.value = button.dataset.command;
+          input.focus();
+          break;
+        }
+        case 'ide-run-cmd': await this.runTerminal(); break;
+        case 'clip-path': {
+          const path = button.dataset.path;
+          const step = stepEl && store.items.find(item => item.id === Number(stepEl.dataset.id));
+          this.addPromptClip(path.split(/[\\/]/).filter(Boolean).pop() || path, path, step?.preview || '');
+          break;
+        }
+        case 'clip-job': {
+          const job = store.jobs.find(item => item.job_id === button.dataset.job);
+          if (job) this.addPromptClip(job.command, `目录：${job.cwd}`, this.jobOutput(job));
+          break;
+        }
+        case 'clip-remove':
+          store.promptClips.splice(Number(button.dataset.index), 1);
+          for (const view of store.views) view.renderPromptBasket();
+          break;
+        case 'clip-clear':
+          store.promptClips = [];
+          store.promptNote = '';
+          for (const view of store.views) view.renderPromptBasket();
+          break;
+        case 'clip-copy': {
+          const snippets = store.promptClips.map(({ label, detail, text }) => [
+            `### ${label.replace(/[\r\n]+/g, ' ')}`, detail,
+            text && text.split('\n').map(line => '    ' + line).join('\n'),
+          ].filter(Boolean).join('\n\n'));
+          const prompt = [store.promptNote.trim() || '请参考以下工作区上下文。', ...snippets].join('\n\n');
+          await this.doc.defaultView.navigator.clipboard.writeText(prompt);
+          this.toast('指令已复制，可在 Gemini 中按 Ctrl+V 粘贴', 'success');
+          break;
+        }
+      }
+    } catch (error) {
+      this.toast(error.message || '本地工作台操作失败', 'error');
+    }
   }
 
   async submitRename() {
@@ -2302,10 +2852,24 @@ class HudView {
 
     const act = btn.dataset.act;
     if (stepEl && btn) ev.preventDefault();
+    if (act.startsWith('ide-') || act.startsWith('clip-')) {
+      await this.runWorkbenchAction(act, btn, stepEl);
+      return;
+    }
     if (act === 'open-pip') {
       openPipWindow();
     } else if (act === 'toggle-notify') {
       toggleNotifications();
+    } else if (act === 'toggle-auto-companion') {
+      await this.updateDock({ action: 'set_auto_companion', auto_companion: store.dock.auto_companion === false });
+    } else if (act === 'dock-swap') {
+      await this.updateDock({ action: 'swap_side', auto_launch: false });
+    } else if (act === 'dock-reset-31') {
+      await this.applyDockRatio(.75, 'left');
+    } else if (act === 'dock-follow') {
+      await this.updateDock(store.dock.magnetic_follow
+        ? { action: 'undock' }
+        : { action: 'set_follow', magnetic_follow: true });
     } else if (act === 'toggle-desktop') {
       try {
         const enabled = !store.settings.desktop_enabled;
@@ -2548,14 +3112,14 @@ class HudView {
     const lockBtn = this.doc.getElementById('lockModeBtn');
     if (lockBtn) {
       const locked = store.routing.mode === 'locked' && store.routing.target_conv_id;
-      lockBtn.className = locked ? 'active-lock' : '';
-      lockBtn.textContent = locked ? '🔒 已锁定当前对话' : '🎯 智能自动分流';
+      lockBtn.classList.toggle('active-lock', Boolean(locked));
+      lockBtn.innerHTML = uiIcon('route') + (locked ? '已锁定当前对话' : '智能自动分流');
     }
     const vBtn = this.doc.getElementById('toggleVerifyBtn');
     if (vBtn) {
       const verifyCount = store.conversations.find(c => c.id === 'conv_system_verify')?.stats?.total || 0;
-      vBtn.textContent = verifyCount > 0 ? `🧪 自检 ${verifyCount}` : '🧪';
-      vBtn.style.display = verifyCount === 0 && store.routing.hide_verify ? 'none' : '';
+      vBtn.innerHTML = uiIcon('check') + (verifyCount > 0 ? `连接自检 ${verifyCount}` : '连接自检');
+      vBtn.hidden = verifyCount === 0 && store.routing.hide_verify;
       vBtn.style.opacity = store.routing.hide_verify ? '0.45' : '1';
       vBtn.title = store.routing.hide_verify ? '当前已隐藏系统自检（点击显示）' : '正在显示系统自检（点击隐藏）';
     }
@@ -2568,10 +3132,23 @@ class HudView {
     const desktop = this.doc.getElementById('desktopToggleBtn');
     if (desktop) {
       const enabled = store.settings.desktop_enabled !== false;
-      desktop.textContent = enabled ? '🛡️ UIA开启' : '⏸️ UIA已暂停';
+      desktop.innerHTML = uiIcon('shield') + (enabled ? '桌面控制已开启' : '桌面控制已暂停');
       desktop.classList.toggle('warning', !enabled);
       desktop.setAttribute('aria-pressed', String(enabled));
     }
+    for (const [id, pressed] of [['autoCompanionBtn', store.dock.auto_companion !== false], ['dockFollowBtn', store.dock.magnetic_follow]]) {
+      const button = this.doc.getElementById(id);
+      if (button) {
+        button.disabled = store.dockBusy;
+        button.classList.toggle('active-lock', pressed);
+        button.setAttribute('aria-pressed', String(pressed));
+      }
+    }
+    for (const id of ['dockSwapBtn', 'dockRatioBadge']) {
+      const button = this.doc.getElementById(id);
+      if (button) button.disabled = store.dockBusy;
+    }
+    this.renderDockRatio();
     const inspectorToggle = this.doc.getElementById('inspectorToggleBtn');
     if (inspectorToggle) {
       inspectorToggle.classList.toggle('active-lock', store.inspectorOpen);
@@ -2580,20 +3157,51 @@ class HudView {
     const workspace = this.doc.querySelector('.workspace');
     if (workspace) workspace.classList.toggle('inspector-closed', !store.inspectorOpen);
 
+    this.renderModes();
     this.renderFocusBanner();
     this.renderProgressPanel();
     this.renderConvStrip(visibleConvs, curId);
     this.renderSidebar(visibleConvs, curId);
-    this.renderConvToolbar(visibleConvs, curId);
-    this.renderFeedOnly(visibleConvs, curId);
+    if (this.mode === 'feed') {
+      this.renderConvToolbar(visibleConvs, curId);
+      this.renderFeedOnly(visibleConvs, curId);
+    }
     this.renderJobs();
     this.renderInspector();
+    this.renderPromptBasket();
+  }
+
+  renderModes() {
+    if (this.isPip) return;
+    this.doc.querySelector('.app-shell').dataset.mode = this.mode;
+    for (const button of this.doc.querySelectorAll('.mode-tabs button')) {
+      const mode = button.dataset.mode;
+      const active = mode === 'inspector' ? store.inspectorOpen
+        : mode === this.mode && !(this.narrow && store.inspectorOpen);
+      button.setAttribute('aria-pressed', String(active));
+    }
+    const activity = this.doc.getElementById('activityView');
+    const terminal = this.doc.getElementById('terminalView');
+    activity.hidden = this.doc.getElementById('convToolbar').hidden = this.mode !== 'feed';
+    this.doc.getElementById('filesView').hidden = this.mode !== 'files';
+    terminal.hidden = this.mode !== 'terminal';
+    const host = terminal.hidden ? activity : this.doc.getElementById('terminalJobsHost');
+    const jobSection = this.doc.getElementById('jobSection');
+    if (jobSection.parentNode !== host) host.prepend(jobSection);
+  }
+
+  jobOutput(job) {
+    return [job.stdout && 'stdout\n' + job.stdout, job.stderr && 'stderr\n' + job.stderr]
+      .filter(Boolean).join('\n\n') || '暂无输出';
   }
 
   renderJobs() {
     const section = this.doc.getElementById('jobSection');
     const list = this.doc.getElementById('jobList');
     section.hidden = store.jobs.length === 0;
+    const terminal = this.mode === 'terminal';
+    const terminalEmpty = this.doc.getElementById('terminalEmpty');
+    if (terminalEmpty) terminalEmpty.hidden = !section.hidden;
     const activeCount = store.jobs.filter(jobIsActive).length;
     this.doc.getElementById('jobTitle').textContent = activeCount ? '⚙️ 后台长任务 · ' + activeCount + ' 个运行中' : '⚙️ 后台长任务';
     const retained = new Set(store.jobs.map(job => job.job_id));
@@ -2605,7 +3213,7 @@ class HudView {
     }
     const labels = { running: '运行中', stopping: '正在终止', completed: '已完成', failed: '失败', stopped: '已停止' };
     const colors = { running: 'running', stopping: 'running', completed: 'done', failed: 'error' };
-    const jobs = store.jobs.slice().sort(sortJobs);
+    const jobs = store.jobs.slice().sort(terminal ? (a, b) => b.started_at - a.started_at : sortJobs);
     for (const [index, job] of jobs.entries()) {
       let card = this.jobCards.get(job.job_id);
       if (!card) {
@@ -2615,10 +3223,11 @@ class HudView {
           <div class="job-head">
             <span class="job-command"></span><span class="badge"></span><span class="job-time"></span>
             <button class="ghost danger" data-act="stop-job">⏹ 终止任务</button>
+            <button class="ghost" data-act="clip-job" hidden>引用输出</button>
           </div>
           <details class="job-console"><summary>stdout / stderr</summary><pre></pre></details>
         `;
-        card.querySelector('button').dataset.job = job.job_id;
+        for (const button of card.querySelectorAll('button')) button.dataset.job = job.job_id;
         this.jobCards.set(job.job_id, card);
       }
       if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
@@ -2629,9 +3238,10 @@ class HudView {
       badge.textContent = labels[job.status] || job.status;
       badge.className = 'badge ' + (colors[job.status] || '');
       card.querySelector('button').hidden = job.status !== 'running';
+      card.querySelector('[data-act="clip-job"]').hidden = !terminal;
+      if (terminal) card.querySelector('.job-console').open = true;
       const consoleOutput = card.querySelector('pre');
-      const output = [job.stdout && 'stdout\n' + job.stdout, job.stderr && 'stderr\n' + job.stderr]
-        .filter(Boolean).join('\n\n') || '暂无输出';
+      const output = this.jobOutput(job);
       if (consoleOutput.textContent !== output) {
         const follow = consoleOutput.scrollHeight - consoleOutput.scrollTop - consoleOutput.clientHeight < 8;
         consoleOutput.textContent = output;
@@ -3176,7 +3786,8 @@ class HudView {
         const pathActions = s.target_path ? `
           <button class="ghost" data-act="path-action" data-action="reveal">📂 定位</button>
           <button class="ghost" data-act="path-action" data-action="open">📄 打开</button>
-          <button class="ghost" data-act="path-action" data-action="copy">📋 复制路径</button>` : '';
+          <button class="ghost" data-act="path-action" data-action="copy">📋 复制路径</button>
+          <button class="ghost" data-act="clip-path" data-path="${esc(s.target_path)}" title="引用路径与执行预览">📎 引用</button>` : '';
         const actionBar = reviewActions || pathActions ? `<div class="path-actions">${reviewActions}${pathActions}</div>` : '';
         const pre = s.preview ? `<pre>${esc(s.preview)}</pre>` : '';
         return `
@@ -3257,6 +3868,7 @@ function applyState(state) {
   store.items = state.items || [];
   store.routing = state.routing || store.routing;
   store.settings = state.settings || store.settings;
+  if (state.dock) store.dock = state.dock;
   store.progress = state.progress || { focus: '', steps: [], conv_id: null, updated_at: null };
   store.checkpoints = state.checkpoints || [];
   store.artifacts = state.artifacts || [];
@@ -3398,7 +4010,119 @@ def _loopback_origin(origin: str) -> bool:
         return False
 
 
+def _ide_directory(files: ScopedFiles, path: str) -> Path:
+    directory = files.resolve(path, allow_root=True)
+    files.checked_directory(directory)
+    return directory
+
+
+def _ide_roots(files: ScopedFiles) -> tuple[list[str], str]:
+    roots = ([entry["name"] for entry in files.list_directory("")["entries"]]
+             if files.all_drives else [str(root) for root in files.roots])
+    for path in dict.fromkeys([str(files.root), *roots]):
+        with suppress(ToolError, OSError):
+            return roots, str(_ide_directory(files, path))
+    return roots, ""
+
+
+def _ide_listing(files: ScopedFiles, path: str, offset: int) -> dict[str, Any]:
+    listing = files.list_directory(path, offset=offset)
+    directory = None if not path and files.multi_root else _ide_directory(files, path)
+    parent = None
+    if directory is not None:
+        if directory == directory.parent and files.all_drives:
+            parent = ""
+        elif directory != directory.parent:
+            with suppress(ToolError, OSError):
+                parent = str(_ide_directory(files, str(directory.parent)))
+    entries = sorted(listing["entries"], key=lambda entry: (entry["kind"] not in ("directory", "drive"), entry["name"].casefold()))
+    for entry in entries:
+        if entry["kind"] in ("directory", "drive", "file"):
+            entry["path"] = str(directory / entry["name"]) if directory is not None else entry["name"]
+    return {**listing, "entries": entries, "absolute_path": str(directory) if directory is not None else "", "parent": parent}
+
+
+def _ide_read(files: ScopedFiles, target: str) -> dict[str, Any]:
+    info = files.file_info(target)
+    if info["kind"] != "file":
+        raise ToolError("请选择一个普通文本文件。")
+    if info["size"] > IDE_TEXT_LIMIT:
+        raise ToolError("文件超过 512 KB，请让 Gemini 分段读取或用外部编辑器打开。")
+    # Read the complete UTF-8 text first to preserve line endings and trailing newlines.
+    with scoped_text_limit(IDE_TEXT_LIMIT):
+        data = files.read_text(target)
+    if data["total_lines"] > IDE_LINE_LIMIT:
+        data["text"] = "".join(data["text"].splitlines(keepends=True)[:IDE_LINE_LIMIT])
+        data["end_line"] = min(data["end_line"], IDE_LINE_LIMIT)
+        data["truncated"] = True
+    return {**data, "path": str(files.file_path(target)), "size_bytes": info["size"]}
+
+
+async def _ide_action(hub: ActivityHub, action: str, body: dict[str, Any]) -> dict[str, Any] | None:
+    files = hub.files
+    if files is None:
+        raise ToolError("本地文件作用域未挂载。")
+    target = str(body.get("path") or "").strip()
+    conv_id = str(body.get("conv_id") or hub._routing.get("target_conv_id") or "")
+    conv = hub._conversations.get(conv_id, {})
+    if action == "roots":
+        roots, default = await asyncio.to_thread(_ide_roots, files)
+        hint = conv.get("workspace_hint") or default
+        if hint and hint != default:
+            try:
+                hint = str(await asyncio.to_thread(_ide_directory, files, hint))
+            except (ToolError, OSError):
+                hint = default
+        return {"ok": True, "roots": roots, "default_path": default, "workspace_hint": hint}
+    if action == "list":
+        return {"ok": True, **await asyncio.to_thread(_ide_listing, files, target, int(body.get("offset", 0)))}
+    if action == "read":
+        return {"ok": True, **await asyncio.to_thread(_ide_read, files, target)}
+    if action == "write":
+        content = body.get("text")
+        if not isinstance(content, str) or len(content.encode("utf-8")) > IDE_TEXT_LIMIT:
+            raise ToolError("请输入 UTF-8 文本，文件大小上限为 512 KB。")
+        expected = body.get("expected_sha256")
+        if expected is not None and (not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)):
+            raise ToolError("文件版本无效，请重新打开文件。")
+        with bind_call_context(None, conv_id=conv.get("id"), tool_name="write_text"), scoped_text_limit(IDE_TEXT_LIMIT):
+            saved = await asyncio.to_thread(files.write_text, target, content, expected_sha256=expected)
+        # The scoped write hook records the checkpoint and refreshes and emits supported previews.
+        return {"ok": True, **saved}
+    if action == "terminal":
+        if hub.jobs is None:
+            raise ToolError("本地终端尚未就绪。")
+        command = str(body.get("command") or "").strip()
+        if not command:
+            raise ToolError("请输入要执行的命令。")
+        raw_cwd = str(body.get("cwd") or "").strip()
+        if not raw_cwd:
+            _, raw_cwd = await asyncio.to_thread(_ide_roots, files)
+            if not raw_cwd:
+                raise ToolError("没有可用的本地工作目录。")
+        cwd = await asyncio.to_thread(_ide_directory, files, raw_cwd)
+        job = await asyncio.to_thread(hub.jobs.start, command, cwd, "powershell")
+        return {"ok": True, "job": job, "cwd": str(cwd)}
+    return None
+
+
 async def _monitor_action(hub: ActivityHub, path: str, body: dict[str, Any]) -> dict[str, Any] | None:
+    if path == "/api/dock":
+        follow = body.get("magnetic_follow")
+        companion = body.get("auto_companion")
+        state = await asyncio.to_thread(
+            hub.dock.act, str(body.get("action") or "snap"), preset=body.get("preset"),
+            ratio=body.get("ratio"), gemini_side=body.get("gemini_side"),
+            magnetic_follow=follow if isinstance(follow, bool) else None,
+            auto_companion=companion if isinstance(companion, bool) else None,
+            auto_launch=bool(body.get("auto_launch", True)), resnap=bool(body.get("resnap", True)),
+        )
+        return {"ok": True, "dock": state}
+    if path.startswith("/api/ide/"):
+        try:
+            return await _ide_action(hub, path.removeprefix("/api/ide/"), body)
+        except OSError as exc:
+            raise ToolError(f"本地工作台操作失败。{exc.strerror or exc}") from None
     conv_id = str(body.get("conv_id", ""))
     if path == "/api/conversations/new":
         title = body.get("title")
@@ -3548,7 +4272,9 @@ async def _handle_monitor_http(hub: ActivityHub, reader: asyncio.StreamReader, w
                 _json_response(writer, {"ok": False, "error": "HUD 请求的令牌或内容类型无效。"}, "403 Forbidden")
             else:
                 size = int(headers.get("content-length", "0"))
-                if not 0 < size <= 65536 or "content-length" in duplicates or "transfer-encoding" in headers:
+                # JSON may expand a single UTF-8 control byte into a six-byte escape.
+                max_body = 6 * IDE_TEXT_LIMIT + 65536 if path == "/api/ide/write" else 65536
+                if not 0 < size <= max_body or "content-length" in duplicates or "transfer-encoding" in headers:
                     raise ValueError("Invalid JSON request length")
                 raw_body = await asyncio.wait_for(reader.readexactly(size), timeout=5)
                 body = json.loads(raw_body.decode("utf-8"))
@@ -3614,6 +4340,8 @@ async def _handle_monitor_http(hub: ActivityHub, reader: asyncio.StreamReader, w
 
 @asynccontextmanager
 async def run_monitor_server(hub: ActivityHub, port: int = MONITOR_PORT):
+    hub.bind_loop(asyncio.get_running_loop())
+    hub.dock.set_monitor_port(port)
     clients: dict[asyncio.StreamWriter, asyncio.Task] = {}
     closing = False
 
@@ -3626,7 +4354,11 @@ async def run_monitor_server(hub: ActivityHub, port: int = MONITOR_PORT):
         task.add_done_callback(lambda _: clients.pop(writer, None))
 
     server = await asyncio.start_server(accept, host=MONITOR_HOST, port=port)
+    if port == 0:
+        hub.dock.set_monitor_port(server.sockets[0].getsockname()[1])
     try:
+        if hub.storage_path is not None:
+            hub.dock.enable_companion_monitor(True)
         yield server
     finally:
         closing = True
@@ -3639,4 +4371,5 @@ async def run_monitor_server(hub: ActivityHub, port: int = MONITOR_PORT):
             await asyncio.gather(*(task for _, task in active), return_exceptions=True)
             await server.wait_closed()
         finally:
+            hub.dock.close()
             await hub.flush_pending()

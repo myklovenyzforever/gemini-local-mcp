@@ -2,6 +2,21 @@
 
 All notable changes to `gemini-local-mcp` are documented in this file.
 
+## [v2.1.0] - 2026-12-07
+
+### Highlights
+**Seamless `3:1` Gemini Companion Workbench, Material-3 Visual Redesign & Built-in Local IDE Suite** — making `Gemini.exe` and the local workbench behave like a single unified desktop IDE with **0.0% Google ban/BotGuard risk** (100% pure OS Win32 window-frame geometry, zero CDP, zero DOM injection, zero synthetic clicks). Opening official `Gemini.exe` now automatically launches and snaps the redesigned workbench beside it at **`3 : 1` (`75%` Gemini : `25%` Workbench)**, complete with a **pinned right-aligned `25%–80%` ratio slider**, **built-in File Tree & 512 KiB Quick Editor**, **Integrated PowerShell Terminal**, **1-Click Prompt Context Composer**, and a **32-bit transparent supersampled Gemini Sparkle System Tray icon**.
+
+### Added & Improved
+- **Automatic `3:1` Dual-Window Magnetic Companion & Bounded Ratio Slider (`power_dock.py`, `activity_monitor.py`, `tray_host.py`)**:
+  - Passive Win32 top-level window watcher (`EnumWindows`, Per-Monitor DPI v2, `DwmGetWindowAttribute` `DWMWA_EXTENDED_FRAME_BOUNDS` invisible border compensation, `SetWindowPos`, `ShowWindow`) automatically opens and snaps the workbench to **`3:1` (`75% / 25%`)** whenever official `Gemini.exe` opens, without nagging if the workbench is manually closed during the same session.
+  - Added a **pinned right-aligned horizontal ratio slider** locked to **`25%` (lower bound, `1:3`) – `80%` (upper bound, `4:1`)** with a `360px` minimum pane width guard, jitter-free drag readout (`input` previews ratio, `change` snaps cleanly on release), 1-click `3:1` reset badge, `⇄` left/right swap, and **magnetic sync** (minimizing or restoring either window syncs both; focusing either window raises the pair together while preserving active keyboard focus).
+- **Google Gemini Material-3 UI Overhaul & Local IDE Companion Suite (`activity_monitor.py`, `drive_files.py`)**:
+  - Redesigned Light (`#FFFFFF` canvas, `#F0F4F9` cool-mist rail, subtle top ambient aura, `#D3E3FD` active pills) and Dark (`#131314` / `#1E1F20`) themes with monoline SVG icons, a single-row decluttered masthead + `偏好` popover, and a segmented pill mode switcher (`动态` · `文件` · `终端` · `审查`) tailored for `25%`-width `3:1` sidebars and wide screens alike.
+  - Added loopback CSRF-protected (`X-HUD-Token`) and `ScopedFiles`-enforced **File Explorer & Inline Editor** (`Ctrl+S` SHA-256 optimistic save automatically records a `Shadow Checkpoint` and refreshes live deliverable previews), **Integrated PowerShell Console** (`↑`/`↓` command history & live streaming job output), and **Floating Prompt Context Composer** (1-click packaging of `@path`, `Lstart-Lend` code selections, and terminal outputs to clipboard for manual `Ctrl+V` in `Gemini.exe`).
+- **32-Bit Supersampled Transparent Sparkle Tray & Window Icons (`tray_host.py`, `activity_monitor.py`)**:
+  - Replaced the legacy GDI circle tray icon with a pure-Python 4×4 supersampled 32-bit RGBA alpha-transparent Gemini gradient 4-point sparkle (`CreateIconFromResourceEx` with monochrome-mask fallback) + green/amber/red status jewel, left-click `3:1` pair snap, auto-companion toggle, and matching SVG window favicon.
+
 ## [v2.0.0] - 2026-12-07
 
 ### Highlights

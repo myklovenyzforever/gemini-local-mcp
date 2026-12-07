@@ -32,11 +32,13 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 import power_browser
+import power_dock
 import power_documents
 import power_http
 import power_science
 import power_windows
 import server as local_mcp
+import tray_host
 from activity_monitor import SYSTEM_VERIFY_CONV_ID, ActivityHub, ActivityMonitorMiddleware, run_monitor_server
 from drive_files import REPARSE, ScopedFiles, list_mounted_drives
 from power_files import archive_member_parts, find_git
@@ -637,7 +639,9 @@ async def _verify_offline_roots(root: Path):
                 result = await client.call_tool(*action, raise_on_error=False)
                 assert result.is_error and "explicit mounted drive path" in result.content[0].text
 
-    multi = ScopeConfig.from_dict({"roots": [str(offline), str(root)]})
+    # Keep the authorized fixture separate from the simulated installation, even with a workspace-local TEMP.
+    with patch.object(local_mcp, "BASE", root.with_name(f"{root.name}-mcp-installation")):
+        multi = ScopeConfig.from_dict({"roots": [str(offline), str(root)]})
     assert multi.default_root == root
     async with Client(create_server(None, multi)) as client:
         listing = await client.call_tool("list_directory", {})
@@ -870,7 +874,228 @@ def verify_v11_units():
     print("v1.1 stability checks passed for rollback, offline paths, routing, cancellation, background saves, HUD security and SSE reconnection/shutdown.")
 
 
+def _verify_auto_companion():
+    gemini = hud = None
+    iconic = set()
+    browser_calls = []
+
+    def open_browser(args, _name):
+        nonlocal hud
+        browser_calls.append(args)
+        hud = 20
+
+    with tempfile.TemporaryDirectory(dir=BASE) as temp, patch.multiple(
+        power_dock, find_gemini_window=lambda: gemini, find_hud_window=lambda: hud,
+        find_gemini_executable=lambda: None, _available_window=lambda hwnd: hwnd in (gemini, hud),
+        _find_hud_browser=lambda: Path(temp) / "chrome.exe",
+        win32gui=SimpleNamespace(IsIconic=iconic.__contains__, GetForegroundWindow=lambda: gemini),
+    ):
+        dock = power_dock.WindowDockManager(storage_dir=Path(temp), monitor_port=12345)
+        try:
+            assert dock.snapshot()["auto_companion"] and dock._watcher is None
+            with patch.object(dock, "_watch_loop"), patch.object(dock._closed, "wait", return_value=False) as delay, \
+                    patch.object(dock, "_launch", side_effect=open_browser), patch.object(dock, "_place_pair") as place:
+                gemini = 10
+                dock._watch_companion()
+                place.assert_not_called()
+
+                gemini = None
+                dock.enable_companion_monitor()
+                assert dock._watcher is not None
+                dock._watch_companion()
+                gemini = 10
+                dock._watch_companion()
+                place.assert_called_once_with((10, 20), 0.75, "left")
+                delay.assert_called_once_with(0.3)
+                assert dock.snapshot()["docked"] and dock.snapshot()["magnetic_follow"]
+
+                hud = None
+                dock._watch_pair((10, 20), 0.75, "left")
+                dock._watch_companion()
+                assert not dock.snapshot()["docked"] and len(browser_calls) == 1
+
+                gemini = None
+                dock._watch_companion()
+                assert dock._companion_seen_gemini is None
+                gemini = 11
+                iconic.add(gemini)
+                dock._watch_companion()
+                assert len(browser_calls) == 1
+                iconic.clear()
+                dock._watch_companion()
+                place.assert_called_with((11, 20), 0.75, "left")
+                assert place.call_count == 2 and len(browser_calls) == 2
+
+                hud = None
+                dock._watch_pair((11, 20), 0.75, "left")
+                gemini = None
+                dock._watch_companion()
+                gemini = 12
+
+                def close_during_browser_launch(args, name):
+                    nonlocal gemini
+                    open_browser(args, name)
+                    gemini = None
+
+                with patch.object(dock, "_launch", side_effect=close_during_browser_launch):
+                    dock._watch_companion()
+                assert place.call_count == 2 and dock._companion_seen_gemini is None
+
+                assert dock.act("set_auto_companion", auto_companion=False)["auto_companion"] is False
+                gemini, hud = 13, None
+                dock._watch_companion()
+                assert place.call_count == 2 and len(browser_calls) == 3
+                assert browser_calls == [[
+                    str(Path(temp) / "chrome.exe"), "--app=http://127.0.0.1:12345/", "--window-size=1280,820",
+                ]] * 3
+
+            reloaded = power_dock.WindowDockManager(storage_dir=Path(temp))
+            try:
+                assert reloaded.snapshot()["auto_companion"] is False and reloaded._watcher is None
+            finally:
+                reloaded.close()
+        finally:
+            dock.close()
+
+
 def verify_v20_units():
+    for status, jewel in (("green", (34, 197, 94)), ("yellow", (245, 158, 11)), ("red", (239, 68, 68))):
+        png = tray_host.render_status_icon_png(status)
+        assert png.startswith(b"\x89PNG\r\n\x1a\n") and png[12:16] == b"IHDR"
+        assert struct.unpack_from(">IIBBBBB", png, 16) == (64, 64, 8, 6, 0, 0, 0)
+        size, kind = struct.unpack_from(">I4s", png, 33)
+        assert kind == b"IDAT" and png is tray_host.render_status_icon_png(status)
+        rgba = zlib.decompress(png[41:41 + size])
+
+        def pixel(x, y):
+            begin = y * 257 + 1 + x * 4
+            return tuple(rgba[begin:begin + 4])
+
+        assert pixel(0, 0) == (0, 0, 0, 0) and pixel(63, 63) == (0, 0, 0, 0)
+        red, green, blue, alpha = pixel(30, 30)
+        assert alpha == 255 and blue > red > green
+        assert pixel(49, 49) == (*jewel, 255) and pixel(38, 49)[3] == 0
+        assert any(0 < pixel(x, y)[3] < 255 for y in range(64) for x in range(64))
+    _verify_auto_companion()
+    print("Tray PNG alpha, companion session transitions, and passive browser-only launch passed.")
+
+    assert power_dock.DEFAULT_RATIO == 0.75 and power_dock.DEFAULT_PRESET == "left_75"
+    assert power_dock.MIN_RATIO == 0.25 and power_dock.MAX_RATIO == 0.80
+    assert power_dock.MIN_PANE_WIDTH == 360
+    work_area = (-1921, 40, 0, 1040)
+    gemini, hud = power_dock.compute_split_rects(work_area)
+    assert gemini == (-1921, 40, 1441, 1000) and hud == (-480, 40, 480, 1000)
+    gemini, hud = power_dock.compute_split_rects(work_area, ratio=0.36, gemini_side="right")
+    assert hud == (-1921, 40, 1229, 1000) and gemini == (-692, 40, 692, 1000)
+    assert power_dock.compute_split_rects((0, 0, 100, 100), ratio=-1)[0][2] == 25
+    assert power_dock.compute_split_rects((0, 0, 100, 100), ratio=2)[0][2] == 80
+    assert power_dock.compute_split_rects((0, 0, 760, 100), ratio=.25)[0][2] == 360
+    assert power_dock.compute_split_rects((0, 0, 760, 100), ratio=.80)[1][2] == 360
+    assert power_dock.compute_split_rects((0, 0, 720, 100), ratio=.80)[0][2] == 360
+    assert power_dock.compensate_invisible_frame(
+        (100, 200, 600, 700), (0, 0, 800, 900), (7, 0, 793, 893),
+    ) == (93, 200, 614, 707)
+    assert power_dock.compensate_invisible_frame(
+        (-700, 40, 699, 1000), (0, 0, 800, 900), (-5, 30, 750, 910),
+    ) == (-700, 16, 723, 1024)
+
+    gemini_hwnd, hud_hwnd = 10, 20
+    iconic, zoomed, calls, events = {gemini_hwnd}, {hud_hwnd}, [], []
+    foreground = 99
+
+    def show(hwnd, action):
+        calls.append((hwnd, action))
+        if action == win32con.SW_MINIMIZE:
+            iconic.add(hwnd)
+        elif action == win32con.SW_RESTORE:
+            iconic.discard(hwnd)
+            zoomed.discard(hwnd)
+
+    window_api = SimpleNamespace(
+        IsIconic=iconic.__contains__, ShowWindow=show,
+        GetForegroundWindow=lambda: foreground, SetWindowPos=lambda *args: calls.append(args),
+    )
+    with tempfile.TemporaryDirectory(dir=BASE) as temp, patch.multiple(
+        power_dock, win32gui=window_api, _work_area=lambda hwnd: work_area,
+        find_gemini_window=lambda: gemini_hwnd, find_hud_window=lambda: hud_hwnd,
+        find_gemini_executable=lambda: None, _available_window=lambda hwnd: True,
+        _is_zoomed=zoomed.__contains__, _visible_window_rect=lambda hwnd, target: target,
+    ):
+        prefs = Path(temp) / "dock-prefs.json"
+        prefs.write_text('{"version": 1, "preset": "right_36", "ratio": 0.36, "gemini_side": "right"}', encoding="utf-8")
+        dock = power_dock.WindowDockManager(storage_dir=Path(temp))
+        dock.set_on_change(events.append)
+        try:
+            state = dock.snapshot()
+            assert (state["preset"], state["ratio"], state["gemini_side"]) == ("left_75", 0.75, "left")
+            with patch.object(dock, "_watch_loop"):
+                state = dock.snap(preset="right_36", auto_launch=False)
+            assert state["docked"] and state["magnetic_follow"] and state == events[-1]
+            assert calls[0] == (gemini_hwnd, win32con.SW_RESTORE)
+            assert calls[2] == (hud_hwnd, win32con.SW_RESTORE)
+            assert calls[1][2:6] == gemini and calls[3][2:6] == hud
+
+            calls.clear()
+            iconic.add(gemini_hwnd)
+            dock._watch_pair((gemini_hwnd, hud_hwnd), 0.36, "right")
+            assert calls == [(hud_hwnd, win32con.SW_MINIMIZE)] and iconic == {gemini_hwnd, hud_hwnd}
+            calls.clear()
+            iconic.remove(hud_hwnd)
+            dock._watch_pair((gemini_hwnd, hud_hwnd), 0.36, "right")
+            assert not iconic and calls[0] == (gemini_hwnd, win32con.SW_RESTORE)
+
+            calls.clear()
+            foreground = gemini_hwnd
+            dock._watch_pair((gemini_hwnd, hud_hwnd), 0.36, "right")
+            flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
+            assert calls == [
+                (hwnd, order, 0, 0, 0, 0, flags)
+                for hwnd in (hud_hwnd, gemini_hwnd)
+                for order in (win32con.HWND_TOPMOST, win32con.HWND_NOTOPMOST)
+            ]
+
+            with patch.object(power_dock, "_available_window", side_effect=lambda hwnd: hwnd != hud_hwnd), \
+                    patch.object(power_dock, "find_hud_window", return_value=None):
+                dock._watch_pair((gemini_hwnd, hud_hwnd), 0.36, "right")
+            assert not events[-1]["docked"] and not events[-1]["hud_found"] and not events[-1]["last_error"]
+            assert dock.set_follow(True)["docked"]
+            assert dock.undock()["magnetic_follow"] is False
+            state = dock.act("set_ratio", ratio=76, auto_launch=False, resnap=False)
+            assert (state["preset"], state["ratio"], state["gemini_side"]) == ("custom", 0.76, "right")
+            _expect_tool_error(lambda: dock.act("set_ratio", ratio=float("nan")), "有效的双窗宽度比例")
+            assert json.loads(prefs.read_text(encoding="utf-8")) == {
+                "version": 2, "ratio": 0.76, "gemini_side": "right", "preset": "custom", "magnetic_follow": False,
+                "auto_companion": True,
+            }
+            reloaded = power_dock.WindowDockManager(storage_dir=Path(temp))
+            try:
+                state = reloaded.snapshot()
+                assert (state["preset"], state["ratio"], state["gemini_side"]) == ("custom", 0.76, "right")
+                assert not state["magnetic_follow"] and not state["docked"]
+            finally:
+                reloaded.close()
+
+            gemini_exe, browser_exe = Path(temp) / "Gemini.exe", Path(temp) / "chrome.exe"
+            dock.set_monitor_port(12345)
+            with patch.multiple(
+                power_dock, find_gemini_window=lambda: None, find_hud_window=lambda: None,
+                find_gemini_executable=lambda: gemini_exe, _find_hud_browser=lambda: browser_exe,
+            ), patch.object(dock, "_wait_for_window", side_effect=[hud_hwnd, gemini_hwnd]) as wait, \
+                    patch("power_dock.subprocess.Popen") as launch:
+                _expect_tool_error(lambda: dock.snap(auto_launch=False), "请先打开 Gemini")
+                launch.assert_not_called()
+                assert dock._resolve_pair(auto_launch=True) == (gemini_hwnd, hud_hwnd)
+                assert [args.args[0] for args in launch.call_args_list] == [
+                    [str(browser_exe), "--app=http://127.0.0.1:12345/", "--window-size=1280,820"],
+                    [str(gemini_exe)],
+                ]
+                assert all(args.kwargs == {"creationflags": subprocess.DETACHED_PROCESS, "close_fds": True}
+                           for args in launch.call_args_list)
+                assert [args.args[1:] for args in wait.call_args_list] == [(6.0, 0.2), (8.0, 0.25)]
+        finally:
+            dock.close()
+    print("Dual-window geometry, magnetic follow, focus order, and preference persistence passed.")
+
     async def verify_without_science():
         with tempfile.TemporaryDirectory(dir=BASE) as temp, patch(
             "power_science.has_science_software",
@@ -1032,19 +1257,22 @@ def verify_power_tools_integration(call, root: Path):
     checkout.mkdir()
 
     def git_run(*args):
-        subprocess.run([git, "-C", str(checkout), *args], check=True, capture_output=True, timeout=10,
-                       env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        return subprocess.run(
+            [git, "-C", str(checkout), *args], check=True, capture_output=True, timeout=10,
+            env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+        ).stdout
 
-    git_run("init", "-q")
-    tracked = checkout / "tracked.txt"
-    tracked.write_text("original\n", encoding="utf-8")
-    git_run("add", "tracked.txt")
-    git_run("-c", "user.name=Fixture Author", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture commit")
-    tracked.write_text("updated\n", encoding="utf-8")
-    changes = structured("git_status_diff", repo_path=path("checkout"), target_path="tracked.txt")
-    assert " M tracked.txt" in changes["status"] and "Fixture commit" in changes["log"] and "+updated" in changes["diff"], changes
-    git_run("add", "tracked.txt")
-    assert "+updated" in structured("git_status_diff", repo_path=path("checkout"), staged=True)["diff"]
+    # Reuse existing history to exercise log and diffs without creating a commit.
+    git_run("clone", "-q", "--local", "--no-hardlinks", "--single-branch", "--no-tags", str(BASE), ".")
+    head = git_run("rev-parse", "--short", "HEAD").decode("ascii").strip()
+    tracked_name = "pilot/hello.py"
+    with (checkout / tracked_name).open("a", encoding="utf-8") as tracked:
+        tracked.write("\n# fixture updated\n")
+    changes = structured("git_status_diff", repo_path=path("checkout"), target_path=tracked_name)
+    assert f" M {tracked_name}" in changes["status"] and changes["log"].startswith(head)
+    assert "+# fixture updated" in changes["diff"], changes
+    git_run("add", tracked_name)
+    assert "+# fixture updated" in structured("git_status_diff", repo_path=path("checkout"), staged=True)["diff"]
     assert structured("git_status_diff", repo_path=path("checkout"), include_diff=False)["diff"] == ""
     git_run("config", "--local", "--add", "include.path", "missing-fixture.gitconfig")
     rejected("git_status_diff", repo_path=path("checkout"))
@@ -1211,7 +1439,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
     assert scripts, "The HUD did not contain an inline script."
     node = shutil.which("node")
     if node:
-        with tempfile.TemporaryDirectory(prefix="mcp-hud-js-") as temp:
+        with tempfile.TemporaryDirectory(dir=BASE, prefix="mcp-hud-js-") as temp:
             for index, script in enumerate(scripts):
                 script_path = Path(temp) / f"hud-{index}.js"
                 script_path.write_text(script, encoding="utf-8")
@@ -1219,8 +1447,150 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
                     [node, "--check", str(script_path)], capture_output=True, text=True, timeout=30,
                 )
                 assert checked.returncode == 0, checked.stderr or checked.stdout
-    for marker in ("inspector", "set-profile", "toggle-desktop", "checkpoints", "artifacts"):
+    for marker in (
+        "inspector", "set-profile", "toggle-desktop", "checkpoints", "artifacts", "autoCompanionBtn", "dockRatioSlider", "dockFollowBtn",
+        'min="25" max="80" step="1" value="75"', "dock-reset-31", "prefs-popover", "mode-tabs", "filesView", "terminalView", "promptBasket",
+        '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,', "toggle-auto-companion",
+    ):
         assert marker in hud_html, marker
+    assert "dockPresetSelect" not in hud_html and "dockSnapBtn" not in hud_html
+
+    dock = client.get(hud_url + "/api/state").raise_for_status().json()["dock"]
+    assert dock["preset"] == "left_75" and dock["gemini_side"] == "left" and not dock["docked"] and not dock["magnetic_follow"]
+    assert dock["auto_companion"] is True
+    assert (dock["ratio"], dock["default_ratio"], dock["min_ratio"], dock["max_ratio"]) == (0.75, 0.75, 0.25, 0.80)
+    assert {item["id"] for item in dock["presets"]} == set(power_dock.LAYOUT_PRESETS)
+
+    def dock_action(action, **options):
+        response = client.post(
+            hud_url + "/api/dock", headers=hud_headers, json={"action": action, "auto_launch": False, **options},
+        ).raise_for_status().json()
+        assert response["ok"], response
+        return response["dock"]
+
+    assert dock_action("status")["preset"] == dock["preset"]
+    assert client.post(hud_url + "/api/dock", json={"action": "status", "auto_launch": False}).status_code == 403
+    with client.stream("GET", hud_url + "/events", timeout=10) as stream:
+        lines = stream.raise_for_status().iter_lines()
+        initial = json.loads(next(lines).removeprefix("data: "))
+        assert initial["type"] == "state" and initial["state"]["dock"]["preset"] == "left_75"
+
+        def dock_event():
+            for line in lines:
+                if line.startswith("data: "):
+                    event = json.loads(line[6:])
+                    if event["type"] == "dock":
+                        return event["dock"]
+            raise AssertionError("The SSE stream closed before publishing a dock event.")
+
+        changed = dock_action("set_preset", preset="right_36", resnap=False)
+        assert changed["preset"] == "right_36" and changed["ratio"] == 0.36 and changed["gemini_side"] == "right"
+        assert dock_event() == changed and not changed["docked"]
+        for raw, expected in ((0.10, 0.25), (0.95, 0.80), (0.75, 0.75)):
+            ratio_state = dock_action("set_ratio", ratio=raw, resnap=False)
+            assert ratio_state["ratio"] == expected and ratio_state["gemini_side"] == "right"
+            assert dock_event() == ratio_state and not ratio_state["docked"]
+        swapped = dock_action("swap_side", resnap=False)
+        assert (swapped["preset"], swapped["ratio"], swapped["gemini_side"]) == ("left_75", 0.75, "left")
+        assert dock_event() == swapped
+        followed = dock_action("set_follow", magnetic_follow=False)
+        assert dock_event() == followed and followed["magnetic_follow"] is False
+        undocked = dock_action("undock")
+        assert dock_event() == undocked and not undocked["docked"] and not undocked["magnetic_follow"]
+        for enabled in (False, True):
+            companion = dock_action("set_auto_companion", auto_companion=enabled)
+            assert dock_event() == companion and companion["auto_companion"] is enabled and not companion["docked"]
+    assert client.get(hud_url + "/api/state").raise_for_status().json()["dock"]["preset"] == "left_75"
+    rejected_dock = client.post(
+        hud_url + "/api/dock", headers=hud_headers,
+        json={"action": "set_preset", "preset": "unknown", "auto_launch": False},
+    )
+    assert rejected_dock.status_code == 400 and rejected_dock.json()["ok"] is False
+    print("HUD docking state, authenticated actions, and SSE passed without launching or moving windows.")
+
+    def ide_post(action, **body):
+        return client.post(hud_url + "/api/ide/" + action, headers=hud_headers, json=body)
+
+    def ide(action, **body):
+        result = ide_post(action, **body).raise_for_status().json()
+        assert result["ok"], result
+        return result
+
+    assert client.post(hud_url + "/api/ide/roots", json={}).status_code == 403
+    roots = ide("roots")
+    assert roots["roots"] == [str(BASE / "pilot")] and roots["default_path"] == str(BASE / "pilot")
+    assert ide("list", path=roots["default_path"])["parent"] is None
+
+    ide_dir = subdir_path / "ide"
+    ide_dir.mkdir()
+    (ide_dir / "Z-folder").mkdir()
+    (ide_dir / "a-folder").mkdir()
+    ide_file = ide_dir / "a-note.md"
+    ide_file.write_bytes(b"# Before\r\n\r\n")
+    listing = ide("list", path=str(ide_dir))
+    assert listing["absolute_path"] == str(ide_dir) and listing["parent"] == str(subdir_path)
+    assert [entry["name"] for entry in listing["entries"]] == ["a-folder", "Z-folder", "a-note.md"]
+    assert listing["entries"][-1]["path"] == str(ide_file)
+    linked = ide_dir / "linked.md"
+    os.link(ide_file, linked)
+    try:
+        entry = next(item for item in ide("list", path=str(ide_dir))["entries"] if item["name"] == linked.name)
+        assert entry["kind"] == "link" and "path" not in entry
+        assert ide_post("read", path=str(linked)).status_code == 400
+    finally:
+        linked.unlink()
+    opened = ide("read", path=str(ide_file))
+    assert opened["text"] == "# Before\r\n\r\n" and opened["size_bytes"] == len(ide_file.read_bytes())
+    checkpoint_count = structured("checkpoint_inspect", action="list")["count"]
+    updated_text = "# 工作台笔记\r\n\r\n"
+    with client.stream("GET", hud_url + "/events", timeout=10) as stream:
+        lines = stream.raise_for_status().iter_lines()
+        assert json.loads(next(lines).removeprefix("data: "))["type"] == "state"
+        saved = ide("write", path=str(ide_file), text=updated_text, expected_sha256=opened["sha256"])
+        saved_events = set()
+        for line in lines:
+            if line.startswith("data: "):
+                event = json.loads(line[6:])
+                if event["type"] in {"artifact", "checkpoints"}:
+                    saved_events.add(event["type"])
+                if saved_events == {"artifact", "checkpoints"}:
+                    break
+        assert saved_events == {"artifact", "checkpoints"}
+    assert ide_file.read_bytes() == updated_text.encode("utf-8") and saved["sha256"] != opened["sha256"]
+    assert ide_post("write", path=str(ide_file), text="stale", expected_sha256=opened["sha256"]).status_code == 400
+    checkpoints = structured("checkpoint_inspect", action="list")
+    assert checkpoints["count"] == checkpoint_count + 1
+    assert any(
+        any(change.get("path") == saved["path"] for change in snapshot["files"])
+        for snapshot in checkpoints["snapshots"]
+    )
+    artifact = next(item for item in structured("artifact_inspect", action="list")["artifacts"] if item["path"] == saved["path"])
+    assert "<h1>工作台笔记</h1>" in client.get(hud_url + artifact["preview_url"]).raise_for_status().text
+
+    large = str(ide_dir / "large.txt")
+    large_text = "#" * (512 * 1024 - 2) + "\r\n"
+    assert ide("write", path=large, text=large_text)["bytes_written"] == 512 * 1024
+    assert ide("read", path=large)["text"] == large_text
+    assert ide_post("write", path=large, text=large_text + "x").status_code == 400
+    (ide_dir / "many-lines.txt").write_text("x\n" * 4001, encoding="utf-8", newline="\n")
+    truncated = ide("read", path=str(ide_dir / "many-lines.txt"))
+    assert truncated["truncated"] and truncated["end_line"] == 4000
+
+    protected = str(BASE / "server.py")
+    assert ide_post("read", path=protected).status_code == 400
+    assert ide_post("write", path=protected, text="blocked").status_code == 400
+    assert ide_post("list", path=str(BASE)).status_code == 400
+    assert ide_post("terminal", cwd=str(BASE), command="Write-Output 'blocked'").status_code == 400
+    started = ide("terminal", cwd=str(ide_dir), command="Write-Output 'ide-term-ok'")
+    assert started["cwd"] == str(ide_dir)
+    for _ in range(80):
+        jobs = client.get(hud_url + "/api/state").raise_for_status().json()["jobs"]
+        job = next((item for item in jobs if item["job_id"] == started["job"]["job_id"]), None)
+        if job and job["status"] not in ("running", "stopping"):
+            break
+        time.sleep(0.1)
+    assert job and job["status"] == "completed" and job["stdout"].strip() == "ide-term-ok", job
+    print("HUD IDE root navigation, scoped read/write, checkpoints, artifact refresh, and PowerShell passed.")
 
     progress = structured(
         "task_progress", focus="v2.0 验收",

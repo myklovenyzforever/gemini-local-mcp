@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
@@ -23,6 +24,7 @@ from send2trash.win.modern import send2trash
 
 
 TEXT_LIMIT = 256 * 1024
+_TEXT_LIMIT_OVERRIDE: ContextVar[int | None] = ContextVar("scoped_text_limit", default=None)
 READ_SLICE_CHAR_LIMIT = 128 * 1024
 BATCH_READ_CHAR_LIMIT = 160 * 1024
 MAX_READ_LINES = 800
@@ -32,6 +34,16 @@ MAX_DIFF_CHARS = 8 * 1024
 CHUNK_LIMIT = 48 * 1024
 MUTATION_BYTES_LIMIT = 16 * 1024 * 1024
 REPARSE = stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+@contextmanager
+def scoped_text_limit(max_bytes: int):
+    token = _TEXT_LIMIT_OVERRIDE.set(max_bytes)
+    try:
+        yield
+    finally:
+        _TEXT_LIMIT_OVERRIDE.reset(token)
+
 
 DEFAULT_IGNORED_DIRS = {
     ".git",
@@ -523,7 +535,8 @@ class ScopedFiles:
                 page.append({"name": entry.name, "kind": "protected", "size": None, "modified_utc": None})
                 continue
             try:
-                page.append(self.metadata(entry_path, entry.stat(follow_symlinks=False)))
+                # Windows DirEntry.stat reports a zero link count even for ordinary files.
+                page.append(self.metadata(entry_path, entry_path.lstat()))
             except (FileNotFoundError, PermissionError):
                 page.append({"name": entry.name, "kind": "unavailable"})
         end = offset + len(page)
@@ -1057,9 +1070,14 @@ class ScopedFiles:
         """Read a UTF-8 text file (up to 256 KiB full, or any line range via 1-based start_line/end_line up to 800 lines / 128 KiB). Returns sha256 and line bounds."""
         target = self.file_path(path)
         size = target.stat().st_size
+        text_limit = _TEXT_LIMIT_OVERRIDE.get()
+        if text_limit is not None and size > text_limit:
+            raise ToolError("The file exceeds the allowed text size.")
         if size > MAX_SEARCH_FILE_BYTES:
             raise ToolError("For files over 2 MiB, use read_file_chunk or search_text.")
         raw = target.read_bytes()
+        if text_limit is not None and len(raw) > text_limit:
+            raise ToolError("The file exceeds the allowed text size.")
         try:
             full_text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -1069,7 +1087,7 @@ class ScopedFiles:
         lines = full_text.splitlines()
         total_lines = len(lines)
 
-        if start_line is None and end_line is None and not with_line_numbers and len(raw) <= TEXT_LIMIT:
+        if start_line is None and end_line is None and not with_line_numbers and len(raw) <= (text_limit or TEXT_LIMIT):
             return {
                 "text": full_text,
                 "sha256": sha,
@@ -1262,7 +1280,7 @@ class ScopedFiles:
     ) -> dict:
         """Create or overwrite a UTF-8 file up to 256 KiB. Defaults to overwrite=True and auto-creates parent folders. Optionally pass expected_sha256 for strict conflict checking or overwrite=False to refuse replacing an existing file."""
         content = text.encode("utf-8")
-        if len(content) > TEXT_LIMIT:
+        if len(content) > (_TEXT_LIMIT_OVERRIDE.get() or TEXT_LIMIT):
             raise ToolError("For files over 256 KiB, use write_file_chunk or edit_text.")
         change = None
         with self.lock:
