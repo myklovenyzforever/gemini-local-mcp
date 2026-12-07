@@ -55,6 +55,20 @@ ID_OPEN_LOGS = 1007
 ID_TOGGLE_NOTIFICATIONS = 1008
 ID_TOGGLE_AUTOSTART = 1009
 ID_EXIT = 1010
+ID_TOOL_PROFILE_ALL = 1011
+ID_TOOL_PROFILE_CODING = 1012
+ID_TOOL_PROFILE_OFFICE_RESEARCH = 1013
+ID_TOOL_PROFILE_AUTOMATION = 1014
+ID_TOGGLE_DESKTOP_CONTROL = 1015
+
+TOOL_PROFILES = (
+    ("all", ID_TOOL_PROFILE_ALL, "全能模式（全部工具）", "全能"),
+    ("coding", ID_TOOL_PROFILE_CODING, "极速编程（代码/Git/终端/子智能体）", "编程"),
+    ("office_research", ID_TOOL_PROFILE_OFFICE_RESEARCH, "科研与办公（文档/看图/下载/科研软件）", "科研"),
+    ("automation", ID_TOOL_PROFILE_AUTOMATION, "网页与桌面自动化（浏览器/UIA/截屏）", "自动化"),
+)
+TOOL_PROFILE_IDS = {command_id: profile for profile, command_id, _, _ in TOOL_PROFILES}
+TOOL_PROFILE_LABELS = {profile: label for profile, _, _, label in TOOL_PROFILES}
 
 STATUS_COLORS = {
     "green": 0x0071CC2E,
@@ -188,9 +202,17 @@ def append_menu(menu: int, text: str, command_id: int, checked: bool = False, se
     win32gui.AppendMenu(menu, flags, command_id, text)
 
 
-def build_menu(routing_mode: str, notifications_enabled: bool, autostart_installed: bool) -> int:
+def build_menu(
+    routing_mode: str,
+    notifications_enabled: bool,
+    autostart_installed: bool,
+    tool_profile: str = "all",
+    desktop_enabled: bool = True,
+) -> int:
     menu = win32gui.CreatePopupMenu()
     routing_label = "已锁定" if routing_mode == "locked" else "智能自动"
+    selected_profile = tool_profile if isinstance(tool_profile, str) and tool_profile in TOOL_PROFILE_LABELS else "all"
+    profile_label = TOOL_PROFILE_LABELS[selected_profile]
     append_menu(menu, "打开实时工作台 (HUD)", ID_OPEN_HUD)
     append_menu(menu, f"切换对话分流：当前 [{routing_label}]", ID_TOGGLE_ROUTING)
     append_menu(menu, "热重启 MCP 服务", ID_RESTART_MCP)
@@ -203,6 +225,17 @@ def build_menu(routing_mode: str, notifications_enabled: bool, autostart_install
     append_menu(menu, "桌面完成/报错提醒", ID_TOGGLE_NOTIFICATIONS, checked=notifications_enabled)
     autostart_label = "开机自动启动（已启用）" if autostart_installed else "开机自动启动（未启用）"
     append_menu(menu, autostart_label, ID_TOGGLE_AUTOSTART, checked=autostart_installed)
+    append_menu(menu, "", 0, separator=True)
+    profile_menu = win32gui.CreatePopupMenu()
+    try:
+        for profile, command_id, label, _ in TOOL_PROFILES:
+            append_menu(profile_menu, label, command_id, checked=profile == selected_profile)
+        win32gui.AppendMenu(menu, win32con.MF_POPUP, profile_menu, f"工具场景档位：当前 [{profile_label}]")
+    except Exception:
+        win32gui.DestroyMenu(profile_menu)
+        win32gui.DestroyMenu(menu)
+        raise
+    append_menu(menu, "允许桌面无障碍操控 (UIA)", ID_TOGGLE_DESKTOP_CONTROL, checked=desktop_enabled)
     append_menu(menu, "", 0, separator=True)
     append_menu(menu, "退出托盘管家", ID_EXIT)
     return menu
@@ -240,6 +273,8 @@ class TrayApp:
         self.items: dict[Any, dict[str, Any]] = {}
         self.jobs: dict[Any, dict[str, Any]] = {}
         self.routing_mode = "auto"
+        self.tool_profile = "all"
+        self.desktop_enabled = True
         self.services_ready = False
         self.sse_connected = False
         self.current_status = "red"
@@ -340,8 +375,21 @@ class TrayApp:
                 ),
             )
 
+    def _apply_settings(self, settings: Any) -> None:
+        if not isinstance(settings, dict):
+            return
+        with self.lock:
+            tool_profile = settings.get("tool_profile")
+            if isinstance(tool_profile, str) and tool_profile in TOOL_PROFILE_LABELS:
+                self.tool_profile = tool_profile
+            desktop_enabled = settings.get("desktop_enabled")
+            if isinstance(desktop_enabled, bool):
+                self.desktop_enabled = desktop_enabled
+
     def _apply_state(self, state: dict[str, Any]) -> None:
         with self.lock:
+            settings = state.get("settings") or {}
+            self._apply_settings(settings)
             self.items = {
                 item.get("id"): item
                 for item in (state.get("items") or [])
@@ -405,6 +453,10 @@ class TrayApp:
             state = event.get("state")
             if isinstance(state, dict):
                 self._apply_state(state)
+        elif event_type == "settings":
+            payload = event.get("payload")
+            if isinstance(payload, dict):
+                self._apply_settings(payload.get("settings"))
         elif event_type == "upsert" and isinstance(event.get("item"), dict):
             self._handle_upsert(event["item"])
             routing = event.get("routing")
@@ -472,6 +524,48 @@ class TrayApp:
                 if state:
                     self._apply_state(state)
             self.stop_event.wait(10.0)
+
+    def _post_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        token = (self.private / "hud.token").read_text(encoding="utf-8-sig").strip()
+        if not token:
+            raise ValueError("missing HUD token")
+        body = json.dumps(settings).encode("utf-8")
+        request = urllib.request.Request(
+            self.base_url + "/api/settings",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Origin": self.base_url,
+                "X-HUD-Token": token,
+            },
+            method="POST",
+        )
+        with self.opener.open(request, timeout=3) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("invalid HUD settings response")
+        self._apply_settings(payload.get("settings") or {})
+        return payload
+
+    def _set_tool_profile(self, tool_profile: str) -> None:
+        try:
+            self._post_settings({"tool_profile": tool_profile})
+            with self.lock:
+                self.tool_profile = tool_profile
+            self._notify("工具场景档位已切换", f"当前：{TOOL_PROFILE_LABELS[tool_profile]}")
+        except (OSError, ValueError):
+            self._notify("无法切换工具场景档位", "请确认 MCP 与 HUD 已启动，且 HUD 令牌存在。", is_error=True)
+
+    def _toggle_desktop_control(self) -> None:
+        enabled = not self.desktop_enabled
+        try:
+            self._post_settings({"desktop_enabled": enabled})
+            with self.lock:
+                self.desktop_enabled = enabled
+            message = "已恢复桌面无障碍操控" if enabled else "已暂停桌面无障碍操控"
+            self._notify("桌面无障碍操控", message)
+        except (OSError, ValueError):
+            self._notify("无法切换桌面无障碍操控", "请确认 MCP 与 HUD 已启动，且 HUD 令牌存在。", is_error=True)
 
     def _toggle_routing(self) -> None:
         try:
@@ -581,11 +675,22 @@ class TrayApp:
                 save_prefs(self.project, self.prefs)
         elif command_id == ID_TOGGLE_AUTOSTART:
             threading.Thread(target=self._toggle_autostart, daemon=True).start()
+        elif command_id in TOOL_PROFILE_IDS:
+            threading.Thread(target=self._set_tool_profile, args=(TOOL_PROFILE_IDS[command_id],), daemon=True).start()
+        elif command_id == ID_TOGGLE_DESKTOP_CONTROL:
+            threading.Thread(target=self._toggle_desktop_control, daemon=True).start()
         elif command_id == ID_EXIT:
             win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
 
     def _show_menu(self) -> None:
-        menu = build_menu(self.routing_mode, bool(self.prefs.get("notifications_enabled", True)), self.is_autostart_installed())
+        with self.lock:
+            menu = build_menu(
+                self.routing_mode,
+                bool(self.prefs.get("notifications_enabled", True)),
+                self.is_autostart_installed(),
+                self.tool_profile,
+                self.desktop_enabled,
+            )
         try:
             x, y = win32gui.GetCursorPos()
             win32gui.SetForegroundWindow(self.hwnd)
@@ -690,14 +795,47 @@ def run_selftest(project: Path) -> int:
                 raise RuntimeError(f"failed to create {status} icon")
             win32gui.DestroyIcon(icon)
         print("[OK] dynamic GDI status icons")
-        menu = build_menu("auto", prefs["notifications_enabled"], False)
-        try:
-            count = win32gui.GetMenuItemCount(menu)
-            if count < 10:
-                raise RuntimeError("tray menu is incomplete")
-            print(f"[OK] native tray menu ({count} items)")
-        finally:
-            win32gui.DestroyMenu(menu)
+        for selected_profile, desktop_enabled in (("coding", False), ("automation", True)):
+            menu = build_menu(
+                "auto",
+                prefs["notifications_enabled"],
+                False,
+                selected_profile,
+                desktop_enabled,
+            )
+            try:
+                count = win32gui.GetMenuItemCount(menu)
+                if count < 13:
+                    raise RuntimeError("tray menu is incomplete")
+                profile_menu = 0
+                desktop_item_found = False
+                for index in range(count):
+                    submenu = win32gui.GetSubMenu(menu, index)
+                    if submenu:
+                        profile_menu = submenu
+                        break
+                if not profile_menu:
+                    raise RuntimeError("tool profile submenu is missing")
+                if win32gui.GetMenuItemCount(profile_menu) != len(TOOL_PROFILES):
+                    raise RuntimeError("tool profile submenu is incomplete")
+                for index, (profile, command_id, label, _) in enumerate(TOOL_PROFILES):
+                    if win32gui.GetMenuItemID(profile_menu, index) != command_id:
+                        raise RuntimeError(f"tool profile command mismatch: {profile}")
+                    checked = bool(win32gui.GetMenuState(profile_menu, command_id, win32con.MF_BYCOMMAND) & win32con.MF_CHECKED)
+                    if checked != (profile == selected_profile):
+                        raise RuntimeError(f"tool profile check state mismatch: {profile}")
+                for index in range(count):
+                    if win32gui.GetMenuItemID(menu, index) == ID_TOGGLE_DESKTOP_CONTROL:
+                        desktop_item_found = True
+                        break
+                if not desktop_item_found:
+                    raise RuntimeError("desktop control menu item is missing")
+                desktop_state = win32gui.GetMenuState(menu, ID_TOGGLE_DESKTOP_CONTROL, win32con.MF_BYCOMMAND)
+                if bool(desktop_state & win32con.MF_CHECKED) != desktop_enabled:
+                    raise RuntimeError("desktop control check state mismatch")
+                print(f"[OK] native tray menu ({count} items, profile submenu, UIA toggle)")
+            finally:
+                win32gui.DestroyMenu(menu)
         print("[OK] window class and message contract")
         return 0
     finally:

@@ -4,17 +4,19 @@ import binascii
 import ctypes
 import difflib
 import hashlib
+import json
 import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
-from typing import TypedDict
+from typing import Callable, TypedDict
 
 from fastmcp.exceptions import ToolError
 from send2trash.win.modern import send2trash
@@ -28,6 +30,7 @@ MAX_OUTLINE_BYTES = 1024 * 1024
 MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
 MAX_DIFF_CHARS = 8 * 1024
 CHUNK_LIMIT = 48 * 1024
+MUTATION_BYTES_LIMIT = 16 * 1024 * 1024
 REPARSE = stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 DEFAULT_IGNORED_DIRS = {
@@ -208,6 +211,12 @@ class ScopedFiles:
         self.multi_root = self.all_drives or len(self.roots) > 1 or (bool(roots) and self.root not in self.roots and not self.root.is_dir())
         self._excluded_norms = sorted({prefix for path in (excluded_paths or []) for prefix in _scope_prefixes(path)})
         self.lock = threading.Lock()
+        self._hook_lock = threading.RLock()
+        self._hook_local = threading.local()
+        self._mutation_hook: Callable[[dict], None] | None = None
+        self._ripgrep_lock = threading.Lock()
+        self._ripgrep_checked = False
+        self._ripgrep_path: str | None = None
         if self.root.is_dir() or not self.multi_root:
             self.checked_directory(self.root)
 
@@ -369,6 +378,104 @@ class ScopedFiles:
             return str(path)
         rel = str(path.relative_to(self.root))
         return "" if rel == "." else rel
+
+    def set_mutation_hook(self, hook: Callable[[dict], None] | None) -> None:
+        if hook is not None and not callable(hook):
+            raise TypeError("The mutation hook must be callable or None.")
+        with self._hook_lock:
+            self._mutation_hook = hook
+
+    def _mutation_hook_enabled(self) -> bool:
+        if getattr(self._hook_local, "depth", 0):
+            return False
+        with self._hook_lock:
+            return self._mutation_hook is not None
+
+    @contextmanager
+    def suppress_mutation_hook(self):
+        depth = getattr(self._hook_local, "depth", 0)
+        self._hook_local.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._hook_local.depth = depth
+
+    def _read_mutation_bytes(self, path: Path) -> tuple[bytes | None, bool]:
+        try:
+            info = self.checked_info(path)
+            if not stat.S_ISREG(info.st_mode):
+                return None, False
+            if info.st_size > MUTATION_BYTES_LIMIT:
+                return None, True
+            with path.open("rb") as stream:
+                data = stream.read(MUTATION_BYTES_LIMIT + 1)
+            if len(data) > MUTATION_BYTES_LIMIT:
+                return None, True
+            return data, False
+        except (OSError, ToolError):
+            return None, False
+
+    def _mutation_change(self, path: Path, before: bytes | None, before_oversize: bool, status: str) -> dict:
+        if status == "deleted":
+            after = None
+            oversize = before_oversize
+        else:
+            after, after_oversize = self._read_mutation_bytes(path)
+            oversize = before_oversize or after_oversize
+        change = {
+            "path": self.display_path(path),
+            "abs_path": str(path),
+            "status": status,
+            "before_bytes": before,
+            "after_bytes": after,
+        }
+        if oversize:
+            change["oversize"] = True
+        return change
+
+    def _notify_mutation(self, op: str, changes: list[dict]) -> None:
+        if getattr(self._hook_local, "depth", 0):
+            return
+        with self._hook_lock:
+            hook = self._mutation_hook
+        if hook is None:
+            return
+        with suppress(Exception):
+            hook({"op": op, "changes": changes})
+
+    def _tree_file_paths(self, root: Path):
+        try:
+            info = self.checked_info(root)
+        except (OSError, ToolError):
+            return
+        if stat.S_ISREG(info.st_mode):
+            yield root
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        for directory, folders, files in os.walk(root, followlinks=False):
+            parent = Path(directory)
+            kept = []
+            for folder in folders:
+                candidate = parent / folder
+                if self._is_excluded(candidate):
+                    continue
+                try:
+                    if candidate.lstat().st_file_attributes & REPARSE:
+                        continue
+                    kept.append(folder)
+                except OSError:
+                    continue
+            folders[:] = kept
+            for filename in files:
+                candidate = parent / filename
+                if self._is_excluded(candidate):
+                    continue
+                try:
+                    if stat.S_ISREG(self.checked_info(candidate).st_mode):
+                        yield candidate
+                except (OSError, ToolError):
+                    continue
 
     @staticmethod
     def metadata(path: Path, info) -> dict:
@@ -581,6 +688,47 @@ class ScopedFiles:
         max_matches: int = 60,
         include_ignored: bool = False,
     ) -> dict:
+        """Search UTF-8 text files beneath an authorized path, using ripgrep for directories when available."""
+        if not query or len(query) > 500:
+            raise ToolError("Provide a non-empty search query (max 500 chars).")
+        if not 0 <= context_lines <= 5 or not 1 <= max_matches <= 200:
+            raise ToolError("Use context_lines from 0 to 5 and max_matches from 1 to 200.")
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            re.compile(query if regex else re.escape(query), flags)
+        except re.error as err:
+            raise ToolError(f"Invalid regular expression: {err}") from None
+        base = self.resolve(path, allow_root=True)
+        base_info = self.checked_info(base)
+        if stat.S_ISREG(base_info.st_mode) or self._find_ripgrep() is None:
+            result = self._search_text_python(
+                query, path, regex, case_sensitive, file_glob, context_lines, max_matches, include_ignored,
+            )
+            result["engine"] = "python"
+            result["truncated"] = result["limit_reached"]
+            return result
+        result = self._search_text_ripgrep(
+            query, base, regex, case_sensitive, file_glob, context_lines, max_matches, include_ignored,
+        )
+        if result is None:
+            result = self._search_text_python(
+                query, path, regex, case_sensitive, file_glob, context_lines, max_matches, include_ignored,
+            )
+            result["engine"] = "python"
+            result["truncated"] = result["limit_reached"]
+        return result
+
+    def _search_text_python(
+        self,
+        query: str,
+        path: str = "",
+        regex: bool = False,
+        case_sensitive: bool = False,
+        file_glob: str | None = None,
+        context_lines: int = 1,
+        max_matches: int = 60,
+        include_ignored: bool = False,
+    ) -> dict:
         """Search UTF-8 text files for a literal string or regex beneath an authorized path. Omit path to use the configured default root. Skips binary files and protected or noisy folders."""
         if not query or len(query) > 500:
             raise ToolError("Provide a non-empty search query (max 500 chars).")
@@ -668,6 +816,159 @@ class ScopedFiles:
             "matches": matches,
             "files_searched": files_searched,
             "limit_reached": limit_reached,
+        }
+
+    def _find_ripgrep(self) -> str | None:
+        with self._ripgrep_lock:
+            if self._ripgrep_checked:
+                return self._ripgrep_path
+            self._ripgrep_checked = True
+            found = shutil.which("rg")
+            if not found and os.name == "nt":
+                local = os.environ.get("LOCALAPPDATA")
+                if local:
+                    packages = Path(local) / "Microsoft" / "WinGet" / "Packages"
+                    try:
+                        candidates = sorted(packages.glob("*ripgrep*/**/rg.exe"), key=str)
+                    except OSError:
+                        candidates = []
+                    for candidate in candidates:
+                        if candidate.is_file():
+                            found = str(candidate)
+                            break
+            self._ripgrep_path = found
+            return found
+
+    def _validated_ripgrep_path(
+        self, value: str, file_glob: str | None, include_ignored: bool,
+    ) -> Path | None:
+        try:
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                return None
+            target = self.resolve(str(candidate), missing_ok=False)
+            if self._is_excluded(target):
+                return None
+            info = self.checked_info(target)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SEARCH_FILE_BYTES:
+                return None
+            if file_glob and not fnmatchcase(target.name.casefold(), file_glob.casefold()):
+                return None
+            if not include_ignored and any(
+                part.casefold() in DEFAULT_IGNORED_DIRS for part in target.parts[:-1]
+            ):
+                return None
+            return target
+        except (OSError, ToolError, ValueError):
+            return None
+
+    def _search_text_ripgrep(
+        self,
+        query: str,
+        base: Path,
+        regex: bool,
+        case_sensitive: bool,
+        file_glob: str | None,
+        context_lines: int,
+        max_matches: int,
+        include_ignored: bool,
+    ) -> dict | None:
+        executable = self._find_ripgrep()
+        if executable is None:
+            return None
+        arguments = [
+            executable, "--json", "--stats", "--no-config", "--no-follow", "--hidden", "--no-ignore",
+            "--max-columns", "500", "--max-filesize", "2M", "--max-count", str(max_matches),
+            "--case-sensitive" if case_sensitive else "--ignore-case",
+        ]
+        if not regex:
+            arguments.append("--fixed-strings")
+        if context_lines:
+            arguments.extend(["--context", str(context_lines)])
+        if file_glob:
+            arguments.extend(["--glob", file_glob])
+        if not include_ignored:
+            for folder in sorted(DEFAULT_IGNORED_DIRS):
+                arguments.extend(["--glob", f"!{folder}/"])
+        arguments.extend(["--", query, str(base)])
+        try:
+            completed = subprocess.run(
+                arguments,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if completed.returncode not in (0, 1):
+            return None
+
+        matches: list[dict] = []
+        contexts: dict[str, dict[int, str]] = {}
+        matched_paths: set[str] = set()
+        files_searched = 0
+        try:
+            events = (json.loads(line) for line in completed.stdout.splitlines() if line.strip())
+            for event in events:
+                kind = event.get("type")
+                data = event.get("data") or {}
+                if kind == "summary":
+                    stats = data.get("stats") or {}
+                    files_searched = int(stats.get("searches") or 0)
+                    continue
+                if kind not in ("match", "context"):
+                    continue
+                path_data = data.get("path") or {}
+                path_text = path_data.get("text")
+                lines_data = data.get("lines") or {}
+                line_text = lines_data.get("text")
+                line_number = data.get("line_number")
+                if not isinstance(path_text, str) or not isinstance(line_text, str) or not isinstance(line_number, int):
+                    return None
+                target = self._validated_ripgrep_path(path_text, file_glob, include_ignored)
+                if target is None:
+                    continue
+                key = str(target)
+                first_line = line_text.splitlines()[0] if line_text.splitlines() else ""
+                if kind == "context":
+                    if key in matched_paths or len(matches) < max_matches:
+                        contexts.setdefault(key, {})[line_number] = first_line[:300]
+                    continue
+                if len(matches) >= max_matches:
+                    continue
+                matched_paths.add(key)
+                matches.append({
+                    "file": self.display_path(target),
+                    "line": line_number,
+                    "text": first_line[:400],
+                    "_target": key,
+                })
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+        if not files_searched:
+            files_searched = len(matched_paths)
+        for item in matches:
+            key = item.pop("_target")
+            if context_lines:
+                line_number = item["line"]
+                nearby = contexts.get(key, {})
+                item["context"] = [
+                    f"{number}: {nearby[number]}"
+                    for number in range(max(1, line_number - context_lines), line_number + context_lines + 1)
+                    if number in nearby
+                ]
+        limit_reached = len(matches) >= max_matches
+        return {
+            "path": self.display_path(base),
+            "matches": matches,
+            "files_searched": files_searched,
+            "limit_reached": limit_reached,
+            "truncated": limit_reached,
+            "engine": "ripgrep",
         }
 
     def file_outline(self, path: str, max_symbols: int = 120) -> dict:
@@ -901,11 +1202,14 @@ class ScopedFiles:
         try:
             with self.lock:
                 destination = target()
+                existed = destination.exists()
+                before, before_oversize = self._read_mutation_bytes(destination) if self._mutation_hook_enabled() else (None, False)
             with self._staged_output(destination) as (stream, temporary):
                 yield destination, stream
                 stream.flush()
                 os.fsync(stream.fileno())
                 stream.close()
+                change = None
                 with self.lock:
                     if target() != destination:
                         raise ToolError("The destination changed while the file was prepared.")
@@ -913,6 +1217,12 @@ class ScopedFiles:
                         temporary.replace(destination)
                     else:
                         temporary.rename(destination)
+                    if self._mutation_hook_enabled():
+                        change = self._mutation_change(
+                            destination, before, before_oversize, "modified" if existed else "created",
+                        )
+            if change is not None:
+                self._notify_mutation("staged_file", [change])
         except OSError as exc:
             raise ToolError(f"Could not write the file: {exc}") from None
 
@@ -954,7 +1264,11 @@ class ScopedFiles:
         content = text.encode("utf-8")
         if len(content) > TEXT_LIMIT:
             raise ToolError("For files over 256 KiB, use write_file_chunk or edit_text.")
+        change = None
         with self.lock:
+            target = self.resolve_with_parents(path, create_parents=create_parents)
+            existed = target.exists()
+            before, before_oversize = self._read_mutation_bytes(target) if self._mutation_hook_enabled() else (None, False)
             target = self.replace_file(
                 path,
                 content,
@@ -962,6 +1276,10 @@ class ScopedFiles:
                 overwrite=overwrite,
                 create_parents=create_parents,
             )
+            if self._mutation_hook_enabled():
+                change = self._mutation_change(target, before, before_oversize, "modified" if existed else "created")
+        if change is not None:
+            self._notify_mutation("write_text", [change])
         return {
             "path": self.display_path(target),
             "bytes_written": len(content),
@@ -991,8 +1309,13 @@ class ScopedFiles:
             after, hunks_applied = _apply_hunks_to_text(before, edits)
             new_bytes = after.encode("utf-8")
             shown = self.display_path(target)
+            change = None
             if not dry_run:
                 self._atomic_write_bytes(target, new_bytes, replace_existing=True)
+                if self._mutation_hook_enabled():
+                    change = self._mutation_change(target, raw, False, "modified")
+        if change is not None:
+            self._notify_mutation("edit_text", [change])
 
         return {
             "path": shown,
@@ -1122,8 +1445,20 @@ class ScopedFiles:
                 }
                 for item in staged
             ]
+            changes = []
             if not dry_run:
                 self._commit_edits(staged)
+                if self._mutation_hook_enabled():
+                    for item in staged:
+                        original = item["original"]
+                        before_oversize = original is not None and len(original) > MUTATION_BYTES_LIMIT
+                        before = original if original is not None and not before_oversize else None
+                        changes.append(self._mutation_change(
+                            item["target"], before, before_oversize,
+                            "created" if item["action"] == "created" else "modified",
+                        ))
+        if changes:
+            self._notify_mutation("apply_edits", changes)
 
         return {
             "applied": not dry_run,
@@ -1192,13 +1527,21 @@ class ScopedFiles:
             content = base64.b64decode(base64_data, validate=True)
         except (binascii.Error, ValueError):
             raise ToolError("Provide valid Base64 content.") from None
+        change = None
         with self.lock:
             if offset == 0:
-                self.replace_file(path, content, expected_sha256, overwrite=overwrite, create_parents=True)
+                target = self.resolve_with_parents(path, create_parents=True)
+                existed = target.exists()
+                before, before_oversize = self._read_mutation_bytes(target) if self._mutation_hook_enabled() else (None, False)
+                target = self.replace_file(path, content, expected_sha256, overwrite=overwrite, create_parents=True)
+                if self._mutation_hook_enabled():
+                    change = self._mutation_change(target, before, before_oversize, "modified" if existed else "created")
             else:
                 if expected_sha256 is not None:
                     raise ToolError("Provide the expected hash only with the first chunk.")
-                with self.file_path(path).open("r+b") as file:
+                target = self.file_path(path)
+                before, before_oversize = self._read_mutation_bytes(target) if self._mutation_hook_enabled() else (None, False)
+                with target.open("r+b") as file:
                     current_size = file.seek(0, os.SEEK_END)
                     if current_size != offset:
                         if current_size == offset + len(content):
@@ -1213,6 +1556,10 @@ class ScopedFiles:
                     except OSError:
                         file.truncate(offset)
                         raise
+                if self._mutation_hook_enabled():
+                    change = self._mutation_change(target, before, before_oversize, "modified")
+        if change is not None:
+            self._notify_mutation("write_file_chunk", [change])
         return {"next_offset": offset + len(content)}
 
     def create_directory(self, path: str, parents: bool = True) -> dict:
@@ -1254,6 +1601,7 @@ class ScopedFiles:
 
     def copy_path(self, source: str, destination: str) -> dict:
         """Copy a file or directory to a new path on any authorized drive."""
+        changes = []
         with self.lock:
             original = self.resolve(source)
             target = self.resolve_with_parents(destination, create_parents=True)
@@ -1262,10 +1610,14 @@ class ScopedFiles:
             if original.is_dir():
                 self._check_does_not_contain_excluded(original)
             self._staged_copy(original, target)
+            if self._mutation_hook_enabled():
+                changes = [self._mutation_change(path, None, False, "created") for path in self._tree_file_paths(target)]
+        self._notify_mutation("copy_path", changes)
         return {"path": self.display_path(target)}
 
     def move_path(self, source: str, destination: str) -> dict:
         """Move or rename a file or directory within or across authorized drives."""
+        changes = []
         with self.lock:
             original = self.resolve(source)
             target = self.resolve_with_parents(destination, create_parents=True)
@@ -1274,6 +1626,11 @@ class ScopedFiles:
             if original.is_dir():
                 self.check_tree(original)
             if str(original) != str(target):
+                hook_enabled = self._mutation_hook_enabled()
+                if hook_enabled:
+                    for path in self._tree_file_paths(original):
+                        before, oversize = self._read_mutation_bytes(path)
+                        changes.append(self._mutation_change(path, before, oversize, "deleted"))
                 if original.drive.casefold() == target.drive.casefold():
                     original.rename(target)
                 else:
@@ -1282,13 +1639,27 @@ class ScopedFiles:
                         shutil.rmtree(original)
                     else:
                         original.unlink()
+                if hook_enabled:
+                    changes.extend(
+                        self._mutation_change(path, None, False, "created")
+                        for path in self._tree_file_paths(target)
+                    )
+        if str(original) != str(target):
+            self._notify_mutation("move_path", changes)
         return {"path": self.display_path(target)}
 
     def recycle_path(self, path: str) -> dict:
         """Send a file or directory on any authorized drive to the Windows Recycle Bin."""
+        changes = []
         with self.lock:
             target = self.resolve(path)
             if target.is_dir():
                 self.check_tree(target)
+            hook_enabled = self._mutation_hook_enabled()
+            if hook_enabled:
+                for file_target in self._tree_file_paths(target):
+                    before, oversize = self._read_mutation_bytes(file_target)
+                    changes.append(self._mutation_change(file_target, before, oversize, "deleted"))
             send2trash(str(target))
+        self._notify_mutation("recycle_path", changes)
         return {"path": self.display_path(target), "recycled": True}

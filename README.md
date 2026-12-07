@@ -3,14 +3,14 @@
 [![Release](https://img.shields.io/github/v/release/myklovenyzforever/gemini-local-mcp?label=Release)](https://github.com/myklovenyzforever/gemini-local-mcp/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6)](./README.md#支持的系统与客户端)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](./requirements.txt)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-38%20(23%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-53%20%2F%2054%20(32%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](./LICENSE)
 
-[中文说明](./README.md) | [English README](./README.en.md) | [更新日志 (CHANGELOG)](./CHANGELOG.md) | [38 项工具速查表](./gemini-skill/TOOLS-CHEATSHEET.md)
+[中文说明](./README.md) | [English README](./README.en.md) | [更新日志 (CHANGELOG)](./CHANGELOG.md) | [54 项工具速查表](./gemini-skill/TOOLS-CHEATSHEET.md)
 
 > **非官方开源项目声明（Disclaimer）**：本项目为社区独立开源工具，基于 Google 官方公开的 **Gemini Connected Apps Model Context Protocol (MCP)** 与 **OAuth 2.1** 标准构建，与 Google 官方无隶属或背书关系。
 
-让 **Google Gemini 桌面端（`Gemini.exe`）/ 网页版 / 手机 App** 拥有媲美 **Antigravity / Cursor** 的全栈本地 Windows 工程与科研办公体验——**代码读写、Word/Excel 原生生成与 PDF/PPT 解析、本地图片与论文子图局部裁剪视觉核查、双屏截屏、剪贴板截图读取、公开文件流式下载、后台长耗时任务、Git/SQLite/压缩包管理**全部留在你自己的 Windows 电脑本地完成，并配备**支持一键置顶画中画（PiP）、多对话归类、后台流式控制台与 Windows 右下角系统托盘管家的本地实时中文执行工作台**。
+让 **Google Gemini 桌面端（`Gemini.exe`）/ 网页版 / 手机 App** 拥有高度对齐 **Antigravity Desktop** 的全栈本地 Windows 工作台体验——**自动时光机快照与双栏红绿回滚、右侧沙箱交付物与 Office 转 PDF 高保真预览、Word/Excel/16:9 PPTX 零依赖原生生成、`ripgrep` 百倍极速检索与代码语义诊断、只读预演 + 单次确认批改与并发自检、零 Playwright 原生 Edge/Chrome CDP 浏览器智能体、本机 Codex/StepCode 多模型子智能体协同（支持隔离 `git worktree`）、带紧急开关的 Win32 无障碍桌面操控、动态场景工具档位以及按需自动识别的 Origin/Aspen 科研软件连接器**全部运行在你自己的 Windows 电脑本地，并配备**三栏实时工作台、一键置顶画中画（PiP）步骤条与 Windows 系统托盘管家**。
 
 ---
 
@@ -19,7 +19,7 @@
 - [支持的系统与客户端](#支持的系统与客户端)
 - [环境与依赖说明（必选与可选）](#环境与依赖说明必选与可选)
 - [架构概览](#架构概览)
-- [38 项内置工具一览](#38-项内置工具一览)
+- [53 / 54 项内置工具一览](#53--54-项内置工具一览)
 - [快速开始](#快速开始)
 - [本地自检与端到端验证](#本地自检与端到端验证)
 - [常见问题与安全提示](#常见问题与安全提示)
@@ -29,13 +29,15 @@
 ## 核心特性
 
 - **100% 官方标准合规接入**：基于 FastMCP（Streamable HTTP）+ 本机单用户 Keycloak（OAuth 2.1 + PKCE）+ Cloudflare Tunnel HTTPS 转发，同时兼容动态客户端注册（DCR）、`client_secret_basic` 与 Google Account Linking 表单鉴权，零抓包、零逆向、零封号风险。
-- **38 项全栈 Windows 原生工具（其中 23 项为免打扰只读工具）**：覆盖代码探索、跨文件原子修改、Word/Excel 原生读写与 PPT/PDF 直读、支持原图局部裁剪的多模态看图与双屏截屏、剪贴板交互、免弹窗 Git 与 SQLite、Windows 作业级后台任务、端口排查、防 SSRF 网页抓取与流式文件下载及跨对话持久记忆。
-- **产品级本地实时工作台、置顶悬浮窗 & Windows 系统托盘管家（`127.0.0.1:17662`）**：
-  - 彻底解决 Gemini Desktop 多步调用工具期间“黑盒转圈看不见进度”的痛点；
-  - 物理绑定 `127.0.0.1` 本地回环并内置 `Origin`/`Host`/`X-HUD-Token` 防跨站请求保护，绝不通过公网隧道暴露；
-  - 支持 Edge / Chrome **Document Picture-in-Picture 一键置顶悬浮小窗**，主窗口与悬浮窗视图双向同步，内置**后台长任务实时流式日志与一键终止面板**、文件路径快捷定位/打开按钮及可选完成提示音；
-  - 配备原生零依赖 **Windows 系统托盘常驻助手（`tray_host.py`）**，支持绿/黄/红动态状态图标、右键中文快捷运维菜单与后台任务完成/报错桌面气泡通知；
-  - 支持**按对话自动/手动归类**（自动隔离系统自检、按项目目录与时间自动分流、`➕ 新对话`、`🔒 锁定当前对话`、重命名、置顶、合并对话、单轮迁移、一键复制 Markdown 摘要）。
+- **Antigravity Desktop 对标级 53 / 54 项全栈工具（32 项只读免弹窗 + 4 档场景动态切换）**：
+  - **自动时光机快照与一键回滚**：所有写操作底层自动保存 SHA-256 去重快照，支持在工作台双栏红绿对比 Diff 并按单文件或整轮秒级撤回（新建文件自动入回收站，撤回前自动生成防悔快照，内置外部修改冲突拦截）；
+  - **交付物沙箱实时预览 & 全套 Office 引擎**：零额外依赖原生生成 `.docx`、`.xlsx` 和 **16:9 `.pptx` 幻灯片**，支持调用本机隔离 Office COM 导出高保真 `.pdf`（`office_export`），并在工作台右侧 `<iframe>` 实时渲染 HTML、Markdown、Mermaid、LaTeX、SVG、PDF、图片与 Office 文档；
+  - **极速检索、预演批改与代码智能**：`search_text` 自动启用 `ripgrep` 极速引擎；`plan_changes` + `apply_change_plan` 将最多 20 步跨文件改动合并为“只读 Diff 预演 → 单次确认原子落盘”；`run_checks` 并发执行最多 8 项检查；`code_intel` 提供 AST + `rg` 定义/引用跳转与 `ruff`/`pyright`/`tsc` 诊断；
+  - **原生 CDP 浏览器、多模型子智能体、Win32 UIA 与科研软件联动**：零 Playwright 驱动独立隔离 Profile 的 Edge/Chrome（`[e1]` 快照、点击输入、脱敏 Console/Network 日志与网页截图）；后台非阻塞调度本机 `codex` / `stepcode` CLI（支持隔离临时 `git worktree` 编码与审查合并）；`.NET UIAutomation` 桌面无障碍操控（敏感窗口黑名单 + 托盘/工作台一键暂停开关）；本机装有 Origin / Aspen Plus 时自动暴露 `science_connector`。
+- **产品级三栏本地实时工作台、置顶步骤条 & Windows 系统托盘管家（`127.0.0.1:17662`）**：
+  - 物理绑定 `127.0.0.1` 本地回环并内置 `Origin`/`Host`/`X-HUD-Token` 防跨站请求保护与严格预览沙箱 `Content-Security-Policy`（`connect-src 'none'`），绝不通过公网隧道暴露；
+  - 配备**顶部 Antigravity 同款实时任务步骤条（主窗口与 PiP 置顶小窗同步）**、**右侧可折叠四标签审查栏（✨ 实时预览 / 🔀 Diff 与撤回 / 🌐 浏览器 / 🤖 子智能体）**及时间流卡片一键查看 Diff/撤回/预览快捷按钮；
+  - 原生零依赖 **Windows 系统托盘常驻助手（`tray_host.py`）** 支持绿/黄/红动态状态图标、**工具场景档位子菜单（全能 / 极速编程 / 科研办公 / 网页与桌面自动化）**、**允许桌面无障碍操控 (UIA) 紧急开关**与任务完成气泡通知。
 - **纵深防御本地安全模型**：
   - 支持最小单目录沙箱（默认 `./pilot`）、多目录白名单，或动态全盘模式（`all_drives` + 系统/密钥目录黑名单）；
   - 强制屏蔽 MCP 自身运行与 `.private` 凭据目录，拦截 NTFS 重解析点（符号链接/目录联接）、NTFS 8.3 短路径别名绕过、UNC 路径、压缩包 Zip-Slip 路径穿越、恶意 `.git/config` 外部钩子及本机/内网 SSRF 请求。
@@ -79,9 +81,14 @@
 | `pywin32` | `>=311` | 必选（Windows） | 支撑 `background_job_control` 创建 Windows Job Object 托管后台子进程树及 Win32 路径检查。 |
 | `pypdf` | `>=5.0.0` | 推荐（可选降级） | 支撑 `read_document` 提取 `.pdf` 目录书签与分页文本；若未安装，其余 37 项工具与 `.docx/.xlsx/.pptx` 读写仍可正常使用。 |
 
-### 3. 按需可选系统工具（Optional Host Tools）
-- **Git for Windows（`git.exe`）**：仅在调用 `git_status_diff` 工具时需要（自动从 `PATH`、`C:\Program Files\Git` 或 `D:\Program Files\Git` 探测）。
-- **Windows 系统自带组件（无需单独安装）**：`.NET System.Drawing` / `System.Windows.Forms`（支撑 `capture_screen`、`view_image` 缩放与剪贴板图像读取）、`System32\curl.exe`、`netstat.exe`、`tasklist.exe`。
+### 3. 按需可选系统工具（Optional Host Tools，自动探测、缺失优雅降级）
+- **`ripgrep`（`rg.exe`）**：检测到时自动为 `search_text` 与 `code_intel` 提供百倍多核全文/正则搜索加速（未安装时自动无缝回退至内置纯 Python 引擎）。
+- **Git for Windows（`git.exe`）**：支撑 `git_status_diff` 及 `subagent_dispatch(mode="worktree_code")` 隔离临时工作树。
+- **Microsoft Edge 或 Google Chrome**：Windows 10/11 自带 Edge，直接支撑 `browser_inspect` / `browser_act` 原生 CDP 网页自动化（无需安装重型 Playwright 浏览器包）。
+- **Microsoft Office（Word / Excel / PowerPoint）**：支撑 `office_export` 导出正式排版 `.pdf` 及工作台右侧 Office 高保真预览（未安装 Office 时 `.docx/.xlsx/.pptx` 纯 Python 读写仍完全可用，预览自动降级为离线结构化 HTML）。
+- **OpenAI Codex CLI（`codex.exe`）/ StepCode CLI（`step.exe`）及 `ruff` / `pyright` / `tsc`**：供 `subagent_dispatch` 多模型后台协同与 `code_intel(action="diagnostics")` 静态检查按需调用。
+- **Origin（`OriginLab`）/ Aspen Plus**：仅在本机注册表检测到对应 COM 组件时才动态挂载第 54 项工具 `science_connector`，普通电脑完全隐藏不占上下文。
+- **Windows 系统自带组件（无需单独安装）**：`.NET System.Drawing` / `System.Windows.Forms` / `UIAutomationClient`（截图、图像裁剪、剪贴板与 `desktop_inspect`/`desktop_act` 无障碍操控）、`System32\curl.exe`、`netstat.exe`、`tasklist.exe`。
 
 ---
 
@@ -94,25 +101,27 @@ Gemini Desktop / Web / Mobile
 Cloudflare Tunnel (bin/cloudflared.exe)
         │  仅转发至本机 127.0.0.1 回环端口
         ├──► 127.0.0.1:17661  Keycloak (单用户本地身份认证)
-        └──► 127.0.0.1:17658  FastMCP Server (server.py + drive_files.py + power_*.py)
+        └──► 127.0.0.1:17658  FastMCP v2.0 Server (53/54 Tools + Auto Checkpoints + Dynamic Profiles)
                                    │
-                                   └──► 127.0.0.1:17662  Live Activity HUD (仅本机可见，支持置顶悬浮窗)
+                                   ├──► 127.0.0.1:17662  3-Column Live Workbench HUD & PiP (预览/Diff回滚/步骤条)
+                                   └──► tray_host.py     Windows 系统托盘常驻管家 (场景档位 & UIA 紧急开关)
 ```
 
 ---
 
-## 38 项内置工具一览
+## 53 / 54 项内置工具一览
 
 完整参数签名请查阅 [`gemini-skill/TOOLS-CHEATSHEET.md`](./gemini-skill/TOOLS-CHEATSHEET.md)：
 
 | 能力分类 | 数量 | 包含工具 |
 | :--- | :---: | :--- |
-| **代码、文件与 Git 只读探索** | 11 | `list_directory`、`directory_tree`、`search_names`、`search_text`、`file_info`、`file_outline`、`read_text`、`read_files_batch`、`read_file_chunk`、`compare_files`、`git_status_diff` |
-| **Office / PDF 原生读写与只读数据库** | 3 | `read_document`（`.docx` / `.xlsx` / `.csv` / `.tsv` / `.pptx` / `.pdf` 直读）、`write_document`（零额外依赖原生生成带表格/插图的 `.docx` 与带公式/筛选的 `.xlsx`）、`query_sqlite`（强制只读 SQLite） |
-| **多模态看图、双屏截屏与剪贴板** | 4 | `view_image`（本地图片 + Word/PPT/ZIP 内嵌图 + `crop_box` 局部原图裁剪）、`capture_screen`（多屏/指定窗口截图）、`read_clipboard`（文字/文件/`Win+Shift+S` 截图）、`write_clipboard` |
-| **精准编辑、文件管理与安全归档** | 10 | `edit_text`、`apply_edits`（最多 15 文件原子修改回滚）、`write_text`、`write_file_chunk`、`create_directory`、`copy_path`、`move_path`、`recycle_path`、`inspect_archive`、`manage_archive` |
-| **终端、后台长任务与系统/端口诊断** | 6 | `run_local_task`、`run_command`、`background_job_control`、`background_job_status`、`system_diagnostics`、`inspect_processes_ports` |
-| **安全网页抓取、流式下载与跨对话记忆** | 4 | `http_fetch`（自动识别系统代理 + 防 SSRF）、`http_download`（最大 200 MiB 公网文件流式下载 + SHA-256 校验）、`memory_read`、`memory_write` |
+| **任务进度、时光机快照与预演批改** | 6 | `task_progress`、`checkpoint_inspect`、`checkpoint_revert`、`plan_changes`、`apply_change_plan`、`run_checks` |
+| **代码检索、语义分析与 Git 只读探索** | 12 | `list_directory`、`directory_tree`、`search_names`、`search_text`（`rg` 加速）、`code_intel`（定义/引用/诊断）、`file_info`、`file_outline`、`read_text`、`read_files_batch`、`read_file_chunk`、`compare_files`、`git_status_diff` |
+| **交付物预览、全套 Office/PDF 与科研软件** | 5 (+1 可选) | `artifact_inspect`（右侧实时预览）、`read_document`（`.docx/.xlsx/.csv/.tsv/.pptx/.pdf`）、`write_document`（原生生成 `.docx` / `.xlsx` / **16:9 `.pptx`**）、`office_export`（转高保真 `.pdf`）、`query_sqlite`；本机装有 Origin/Aspen 时自动启用 `science_connector` |
+| **原生 CDP 浏览器智能体与多模态视觉** | 6 | `browser_inspect`（打开/快照/Console&Network/网页截图）、`browser_act`（点击/输入/按键/选择/滚动）、`view_image`（支持 `crop_box` 原图局部裁剪）、`capture_screen`、`read_clipboard`、`write_clipboard` |
+| **多模型子智能体协同与桌面无障碍操控** | 4 | `subagent_dispatch`（`codex` / `stepcode` 只读审查与隔离 `worktree` 编码）、`subagent_status`、`desktop_inspect`（窗口与 `[u1]` 控件树）、`desktop_act`（受 UIA 紧急开关保护） |
+| **精准编辑、文件管理与安全归档** | 10 | `edit_text`、`apply_edits`、`write_text`、`write_file_chunk`、`create_directory`、`copy_path`、`move_path`、`recycle_path`、`inspect_archive`、`manage_archive` |
+| **终端、后台长任务、网络与跨对话记忆** | 10 | `run_local_task`、`run_command`、`background_job_control`、`background_job_status`、`system_diagnostics`、`inspect_processes_ports`、`http_fetch`、`http_download`、`memory_read`、`memory_write` |
 
 ---
 
@@ -168,19 +177,19 @@ python -m venv .venv
 ### 5. 在 Gemini 中关联应用并导入专属 Skill
 1. 打开 `https://gemini.google.com` → **设置 → 关联应用（Connected Apps）→ 添加自定义应用**，填入 `https://mcp.yourdomain.com/mcp`（如配置了预注册客户端，在「其他设置」填入 Client ID 与 Secret），按提示完成一次本机登录授权。
 2. **同步新工具架构**：每次服务端新增或修改工具后，访问 [Gemini Developer Mode](https://gemini.google.com/devmode) → **Tool schemas** → 点击 **Sync schema**。
-3. **导入配套技能包**：打开 Gemini **技能（Skills）** 页面，直接将本仓库下的 **[`gemini-skill`](./gemini-skill)** 文件夹拖入上传框（注意直接拖文件夹或内部 `.md` 文件，不要压缩成 `.zip`），即可激活分段播报与 38 工具最佳组合策略。
+3. **导入配套技能包**：打开 Gemini **技能（Skills）** 页面，直接将本仓库下的 **[`gemini-skill`](./gemini-skill)** 文件夹拖入上传框（注意直接拖文件夹或内部 `.md` 文件，不要压缩成 `.zip`），即可激活 `task_progress` 步骤播报、预演批改与 54 工具最佳组合策略。
 
 ---
 
 ## 本地自检与端到端验证
 
-无需配置公网域名或 Keycloak，克隆安装依赖后即可直接运行完整离线自检（覆盖全部 38 项工具、原生 Office 读写、局部看图裁剪、全盘保护与 NTFS 短路径拦截、压缩包穿越拦截、只读 SQLite、防 SSRF 下载、后台进程树清理及多对话看板 CSRF 防护）：
+无需配置公网域名或 Keycloak，克隆安装依赖后即可直接运行完整离线自检（覆盖全部 53/54 项工具、自动时光机快照与回滚、预演批改、交付物沙箱预览与 CSP、原生 Word/Excel/PPTX 读写、CDP 无头浏览器、动态场景档位、全盘安全边界及三栏工作台 CSRF 防护）：
 
 ```powershell
 .\.venv\Scripts\python.exe .\verify_local.py
 ```
 
-公网服务启动后，可运行完整 OAuth 2.1 + PKCE + 令牌刷新 + 38 工具端到端联调（若本机开启了系统代理，可通过 `--proxy http://127.0.0.1:7890` 指定）：
+公网服务启动后，可运行完整 OAuth 2.1 + PKCE + 令牌刷新 + 全量工具端到端联调（若本机开启了系统代理，可通过 `--proxy http://127.0.0.1:7890` 指定）：
 
 ```powershell
 .\.venv\Scripts\python.exe .\verify_oauth.py --public --client-auth client_secret_post --browser-handoff

@@ -665,7 +665,7 @@ function Open-Monitor {
     )
     $browser = $browsers | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($browser) {
-        Start-Process -FilePath $browser -ArgumentList @("--app=$url", '--window-size=460,640') | Out-Null
+        Start-Process -FilePath $browser -ArgumentList @("--app=$url", '--window-size=1280,820') | Out-Null
     } else {
         Start-Process $url | Out-Null
     }

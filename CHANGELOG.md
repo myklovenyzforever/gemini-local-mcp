@@ -2,6 +2,34 @@
 
 All notable changes to `gemini-local-mcp` are documented in this file.
 
+## [v2.0.0] - 2026-12-07
+
+### Highlights
+Major **Antigravity Desktop Parity Suite** release — upgrading `gemini-local-mcp` from a 38-tool local connector into a **3-Column Live Agent Workbench + 53/54-Tool Full-Stack Suite** with **Automatic Shadow Checkpoints & 1-Click Visual Diff Revert**, a **Right-Hand Sandboxed Deliverable & High-Fidelity Office PDF Preview Drawer**, **Zero-Extra-Dependency Native 16:9 `.pptx` Generation**, **`ripgrep` 100× Accelerated Search + Concurrent `run_checks` + Single-Confirmation `plan_changes`/`apply_change_plan`**, a **Zero-Playwright Native Edge/Chrome CDP Browser Agent**, **Local `Codex` & `StepCode` Multi-Model Subagent Orchestration (with isolated `git worktree`)**, **Guarded Win32 UI Automation Desktop Control**, **Dynamic Scene Tool Profiles**, and an **Auto-Detected Origin / Aspen Plus Scientific Connector**.
+
+### Added
+- **Shadow Checkpoints & Visual Side-by-Side Revert (`power_checkpoints.py`, `drive_files.py`)**:
+  - Content-addressed SHA-256 blob store (`.private/checkpoints`) hooked automatically into all mutating file operations (`write_text`, `edit_text`, `apply_edits`, `apply_change_plan`, `write_document`, `office_export`, `http_download`, `recycle_path`, etc.) with 100-snapshot / 256 MiB LRU pruning.
+  - Added `checkpoint_inspect` (`list` / `show` with unified + side-by-side red-green diff rows) and `checkpoint_revert` (turn-level or per-file atomic rollback, `send2trash` cleanup for created files, automatic `pre_revert` redo snapshot, and SHA-256 external-edit conflict guard).
+- **Sandboxed Deliverable Registry, Live Preview Drawer & Native `.pptx` / Office PDF Engine (`power_artifacts.py`, `power_documents.py`)**:
+  - Extended pure-Python `write_document(..., slides=[...])` to generate native 16:9 OpenXML PowerPoint `.pptx` decks (title, subtitle, body paragraphs, bullets, styled tables, aspect-fitted PNG/JPEG images, and speaker notes) alongside enhanced `read_document` slide structure extraction.
+  - Added `office_export` & `ArtifactRegistry` (`artifact_inspect`): renders `.html`, `.md`, `.mmd`, `.svg`, `.tex`, `.pdf`, images, and isolated Job-Object Word/Excel/PowerPoint COM -> PDF previews inside the HUD's right-hand `<iframe>` with capability tokens and strict `Content-Security-Policy` sandboxing (`connect-src 'none'`, loopback `frame-ancestors`).
+- **100× `ripgrep` Search, Staged Change Plans, Concurrent Checks & Live Step Bar (`power_plans.py`, `drive_files.py`)**:
+  - Upgraded `search_text` to automatically accelerate via `rg.exe --json` when installed, re-validating every hit against `ScopedFiles` exclusions and NTFS reparse-point checks with seamless Python fallback.
+  - Added read-only `plan_changes` + single-confirmation atomic `apply_change_plan` (up to 20 cross-file `write`/`edit`/`recycle` operations), concurrent Job-Object `run_checks` (up to 8 commands), and live `task_progress` step checklists synced across Main HUD and Always-on-Top PiP.
+- **Zero-Playwright Native Chromium CDP Browser Agent (`power_browser.py`)**:
+  - Added `browser_inspect` and `browser_act` driving system Edge or Chrome over loopback RFC 6455 WebSocket CDP in isolated `.private/browser_profiles` directories (never touching personal `User Data`), with `[e1]` interactive snapshots, token-redacted Console/Network error capture, and PNG screenshots (`localhost` + public HTTP/HTTPS allowed; cloud metadata & LAN RFC1918 blocked).
+- **Multi-Model CLI Subagent Bridge & Code Intelligence (`power_subagents.py`, `power_code_intel.py`)**:
+  - Added `subagent_dispatch` and async `subagent_status` to run local `codex.exe` and `step.exe` non-interactively inside Windows Job Objects across `ask`, `review`, and isolated temporary `git worktree` `worktree_code` + `apply_worktree` modes.
+  - Added `code_intel` (`definition`, `references`, `diagnostics` combining Python `ast`, `rg`, `py_compile`, and optional `ruff` / `pyright` / `tsc --noEmit`).
+- **Guarded Win32 UI Automation & Dynamic Tool Profiles (`power_desktop.py`, `power_tools.py`, `tray_host.py`)**:
+  - Added `.NET UIAutomationClient` `desktop_inspect` (`windows` / `[u1]` control tree) and `desktop_act` (`invoke`, `click`, `set_text`, `send_keys`, `focus`), guarded by a sensitive-window/password denylist and a live System Tray & HUD UIA kill-switch.
+  - Added dynamic FastMCP 4.2.5 Tool Profile switching (`all`, `coding`, `office_research`, `automation`) from both the System Tray submenu and HUD top bar, plus MCP `@mcp.resource` (`mcp://workspace/status`, `mcp://memory/notes`) and `@mcp.prompt` workflow templates.
+- **Optional Scientific Software Connector (`power_science.py`)**:
+  - Auto-detects Origin (`Origin.ApplicationSI` / `Origin.Application`) and Aspen Plus (`Apwn.Document`) via `HKCR` to register `science_connector` on engineering workstations while keeping generic Windows installations completely clean (53 universal tools; 54 when Origin/Aspen is present).
+- **3-Column Live Workbench HUD (`activity_monitor.py`)**:
+  - Upgraded the loopback workbench with a collapsible right-hand 4-tab Inspector (**✨ Preview**, **🔀 Diff & Revert**, **🌐 Browser**, **🤖 Subagents**), top `task_progress` step checklist in both Main HUD and PiP, quick `🔀 查看 Diff` / `↩️ 撤回` / `✨ 预览` buttons on timeline cards, and bidirectional SSE sync with `tray_host.py`.
+
 ## [v1.1.0] - 2026-12-06
 
 ### Highlights

@@ -1,10 +1,21 @@
-# Gemini Local MCP · 38 项全栈工具参数速查表
+# Gemini Local MCP v2.0 · 54 项全栈工具参数速查表
 
-## 一、代码、文件与 Git 只读探索（11 项，`readOnlyHint: true`）
+> 默认 `all`（全能模式）暴露全部 53 项通用工具（本机装有 Origin / Aspen Plus 时自动暴露第 54 项 `science_connector`）。亦可在系统托盘菜单或实时工作台顶栏一键切换 `coding`、`office_research`、`automation` 精简档位。
+
+## 一、任务进度、时光机快照与预演批改工作台（6 项）
+- `task_progress(focus="", steps=None)`（只读）：更新本地主工作台与置顶悬浮窗顶部的实时焦点与步骤清单（`steps=[{"id": "s1", "title": "...", "status": "pending"|"in_progress"|"done"|"skipped"|"failed", "detail": ""}]`，最多 12 步）。
+- `checkpoint_inspect(action="list"|"show", checkpoint_id=None, path=None, limit=30)`（只读）：列出自动保存的写前/写后时光机快照，或查看指定快照的统一 Diff 与双栏红绿对比行数据。
+- `checkpoint_revert(checkpoint_id, paths=None, dry_run=False, force=False)`：一键整轮或按单文件无损回滚到修改前版本（新建文件自动移入回收站，回滚前自动生成 `pre_revert` 防悔快照，默认开启 SHA-256 外部修改冲突保护）。
+- `plan_changes(operations, title="")`（只读）：在内存中预演最多 20 项跨文件新增/局部编辑/回收站删除（`op="write"|"edit"|"recycle"`），返回完整 Diff、`plan_id` 与 `expected_sha256`，零磁盘改动、免确认弹窗。
+- `apply_change_plan(plan_id, expected_sha256)`：校验全部目标文件未被外部改动后，单次确认原子落盘整个变更计划并生成时光机快照。
+- `run_checks(commands, shell="powershell"|"cmd", timeout_sec=60)`：在 Windows Job Object 沙箱中并行执行最多 8 条检查命令（`commands=[{"name": "syntax", "command": "...", "cwd": "..."}]`），汇总通过率、耗时与输出。
+
+## 二、代码检索、语义分析与文件只读探索（12 项，`readOnlyHint: true`）
 - `list_directory(path="", offset=0, limit=100)`：列出目录内容；全盘模式下 `path=""` 返回所有已挂载盘符。
 - `directory_tree(path="", max_depth=3, max_entries=200, include_ignored=False)`：紧凑目录树，自动跳过 `.git`、`node_modules`、`.venv`、`__pycache__`。
 - `search_names(path="", pattern="*", limit=100, include_ignored=False)`：按文件名通配符递归查找。
-- `search_text(query, path="", regex=False, case_sensitive=False, file_glob=None, context_lines=1, max_matches=60, include_ignored=False)`：全文或正则搜索文本内容。
+- `search_text(query, path="", regex=False, case_sensitive=False, file_glob=None, context_lines=1, max_matches=60, include_ignored=False)`：优先调用本机 `ripgrep` (`rg.exe`) 极速全文/正则检索（自动回退纯 Python 并保持沙箱/重解析点校验）。
+- `code_intel(action="definition"|"references"|"diagnostics", path="", symbol=None, line=None, repo_path="")`：Python AST 精确符号定义 + 跨语言 `rg` 定义/引用定位 + 本地静态诊断（`py_compile`/`ruff`/`pyright`/`tsc --noEmit`）。
 - `file_info(path)`：获取文件或目录属性、大小与修改时间。
 - `file_outline(path, max_symbols=120)`：提取代码或 Markdown 的类、函数、章节标题及行号区间。
 - `read_text(path, start_line=None, end_line=None, with_line_numbers=False)`：读取 UTF-8 文本或按 1-based 行号切片读取。
@@ -13,41 +24,43 @@
 - `compare_files(left_path, right_path, context_lines=3, max_files=5000)`：对比两个文件（SHA-256 + unified diff）或递归对比两个目录差异。
 - `git_status_diff(repo_path="", include_diff=True, staged=False, target_path=None, log_count=8)`：免确认弹窗只读查看 Git 分支状态、最近提交与差异。
 
-## 二、Office / PDF 原生读写与只读数据库（3 项）
-- `read_document(path, sheet=None, start_page=1, end_page=15, start_row=1, max_rows=100)`（只读）：原生解析 `.docx`（段落/标题/Markdown 表格/批注/`word/media/*` 插图清单）、`.xlsx/.csv/.tsv`（工作表列表与表格切片）、`.pptx`（幻灯片正文/表格/备注/`ppt/media/*`）及 `.pdf`（书签与分页正文）。
-- `write_document(path, title="", blocks=None, sheets=None, overwrite=False)`：零额外依赖直接生成标准 `.docx` 或 `.xlsx`：
-  - 写 `.docx` 时传 `title` 与 `blocks`（支持 `{"type": "heading", "level": 1..3, "text": "..."}`、`{"type": "paragraph"|"bullet", "text": "..."}`、`{"type": "table", "rows": [[...], ...]}`、`{"type": "image", "path": "...", "width_inches": 5.5, "caption": "..."}`）；
-  - 写 `.xlsx` 时传 `sheets=[{"name": "Sheet1", "headers": [...], "rows": [[..., "=SUM(B2:B10)"]], "freeze_header": True, "auto_filter": True}]`。
-- `query_sqlite(db_path, sql=None, params=None, max_rows=100)`（只读）：严格只读模式查看 SQLite 表结构（省略 `sql` 时）或执行参数化 `SELECT` 查询。
+## 三、交付物实时预览、Office/PDF/PPTX 引擎与科研软件（6 项）
+- `artifact_inspect(action="list"|"preview", path=None, artifact_id=None, title="")`（只读）：查看已自动登记的交付物列表，或将指定 `.html/.md/.mmd/.svg/.tex/.pdf/.docx/.xlsx/.pptx`/图片推送至工作台右侧实时预览窗（Office 文档自动转高保真 PDF 缓存预览）。
+- `read_document(path, sheet=None, start_page=1, end_page=15, start_row=1, max_rows=100)`（只读）：原生解析 `.docx`、`.xlsx/.csv/.tsv`、`.pptx`（含 `title`/`subtitle`/`body`/`table_rows`/`notes`/`embedded_images`）及 `.pdf`。
+- `write_document(path, title="", blocks=None, sheets=None, slides=None, overwrite=False)`：零额外依赖原生生成标准 `.docx`、`.xlsx` 或 **16:9 `.pptx`**：
+  - 写 `.docx` 传 `title` + `blocks`（`heading` / `paragraph` / `bullet` / `table` / `image`）；
+  - 写 `.xlsx` 传 `sheets=[{"name": "Sheet1", "headers": [...], "rows": [[..., "=SUM(B2:B10)"]], "freeze_header": True, "auto_filter": True}]`；
+  - 写 `.pptx` 传 `slides=[{"title": "...", "subtitle": "...", "text": "...", "bullets": [...], "table": [[...]], "image_path": "...", "notes": "..."}]`。
+- `office_export(source_path, destination_path, format="pdf", overwrite=False, timeout_sec=90)`：在隔离的 Windows Job Object 子进程中调用本机 Word / Excel / PowerPoint COM 将 `.docx/.xlsx/.pptx` 导出为正式排版的 `.pdf` 并返回 SHA-256。
+- `query_sqlite(db_path, sql=None, params=None, max_rows=100)`（只读）：严格只读模式查看 SQLite 表结构或执行参数化 `SELECT` 查询。
+- `science_connector(app="origin"|"aspen", action="probe"|"inspect"|"export_graphs"|"run_summary", path="", output_dir=None, graph_format="png"|"pdf"|"svg", timeout_sec=180)`（*可选，仅本机装有 Origin 或 Aspen Plus 时自动暴露*）：在隔离进程中探查 Origin 工作表/图形页并批量导出矢量或高清图，或解析 Aspen `.bkp/.apw` 组分/单元/流股收敛结果。
 
-## 三、多模态视觉看图、屏幕截图与剪贴板（4 项）
-- `view_image(path, archive_member=None, max_dimension=2048, crop_box=None)`（只读）：直接把本地图片（`.png/.jpg/.webp/.gif/.bmp`）或 `.docx/.pptx/.zip` 内嵌图片（如 `archive_member="word/media/image1.png"`）作为原生视觉图像传给 Gemini 查看；可选 `crop_box=[x, y, width, height]` 先按原图像素裁剪局部子图再缩放。
-- `capture_screen(monitor=1, window_title=None, max_dimension=1920)`（只读）：截取主屏（`1`）、副屏（`2`）、全桌面（`0`）或按标题匹配指定软件窗口并直接回传图像。
-- `read_clipboard(include_image=True)`（只读）：读取系统剪贴板中的文本、复制的文件路径列表或刚截好的截图（`Win+Shift+S`）。
-- `write_clipboard(text)`：将文本（上限 512 KiB）直接写入 Windows 剪贴板。
+## 四、原生 CDP 浏览器智能体与多模态视觉/剪贴板（6 项）
+- `browser_inspect(action="open_snapshot"|"snapshot"|"console_network"|"screenshot"|"status", url=None, session_id="default", headless=True, wait_ms=800, full_page=False)`（只读）：零 Playwright 驱动独立隔离 Profile 的 Edge/Chrome（支持公网 `http/https` 与本机 `localhost/127.0.0.1` 开发服务），返回带 `[e1]` 编号的可交互元素快照、脱敏 Console/Network 错误日志或原生 PNG 网页截图。
+- `browser_act(action="click"|"type"|"press"|"select"|"scroll"|"close", session_id="default", ref=None, selector=None, text=None, key=None, submit=False)`：按 `ref="e1"` 或 CSS 选择器操作网页元素，自动返回动作后的新快照与新增报错。
+- `view_image(path, archive_member=None, max_dimension=2048, crop_box=None)`（只读）：查看本地图片或 `.docx/.pptx/.zip` 内嵌图片；可选 `crop_box=[x, y, width, height]` 按原图像素局部裁剪放大。
+- `capture_screen(monitor=1, window_title=None, max_dimension=1920)`（只读）：截取主屏（`1`）、副屏（`2`）、全桌面（`0`）或按标题匹配指定窗口。
+- `read_clipboard(include_image=True)`（只读）：读取剪贴板文本、复制的文件路径列表或 `Win+Shift+S` 截图。
+- `write_clipboard(text)`：将文本（上限 512 KiB）写入 Windows 剪贴板。
 
-## 四、精准编辑、文件管理与安全归档（10 项）
-- `edit_text(path, edits=[{"target": "...", "replacement": "...", "replace_all": False, "start_line": None, "end_line": None}], expected_sha256=None, dry_run=False)`：单文件精准局部替换并返回 diff。
-- `apply_edits(files=[...], dry_run=False)`：单次原子修改或新建最多 15 个文件（任一失败自动全量回滚）。
-- `write_text(path, text, overwrite=True, expected_sha256=None, create_parents=True)`：新建或覆盖完整 UTF-8 文本文件。
+## 五、多模型子智能体协同与桌面 GUI 无障碍操控（4 项）
+- `subagent_dispatch(action="start"|"cancel"|"apply_worktree", agent="codex"|"stepcode", prompt="", cwd="", mode="ask"|"review"|"worktree_code", subagent_id=None, files_context=None, model=None, reasoning_effort=None)`：后台非阻塞调度本机 OpenAI Codex CLI 或 StepCode CLI；`worktree_code` 模式自动创建隔离临时 `git worktree` 编码，审查通过后用 `apply_worktree` 安全同步回原仓库。
+- `subagent_status(subagent_id=None, wait_seconds=0.0, tail_chars=8000)`（只读）：免确认弹窗轮询子智能体运行状态、输出尾部与隔离 `worktree` 的 `git diff`（`wait_seconds` 支持 0～25 秒）。
+- `desktop_inspect(action="windows"|"snapshot", window_title=None, hwnd=None, max_nodes=150)`（只读）：通过 `.NET UIAutomation` 列出顶层可见窗口或提取指定窗口的 `[u1]` 无障碍控件树（自动屏蔽密码框与敏感安全窗口）。
+- `desktop_act(action="invoke"|"click"|"set_text"|"send_keys"|"focus", hwnd=None, window_title=None, ref=None, control_name=None, control_type=None, text=None, keys=None)`：操控桌面原生应用控件（受系统托盘与工作台顶栏「UIA 紧急暂停开关」实时管控）。
+
+## 六、精准编辑、文件管理与安全归档（10 项）
+- `edit_text(path, edits=[...], expected_sha256=None, dry_run=False)`：单文件精准局部替换并返回 diff。
+- `apply_edits(files=[...], dry_run=False)`：单次原子修改或新建最多 15 个文件（失败自动全量回滚）。
+- `write_text(path, text, overwrite=True, expected_sha256=None, create_parents=True)`：新建或覆盖 UTF-8 文本文件。
 - `write_file_chunk(path, base64_data, offset=0, expected_sha256=None, overwrite=True)`：Base64 分块写入二进制文件。
-- `create_directory(path, parents=True)`：创建文件夹。
-- `copy_path(source, destination)`：同盘或跨盘复制文件/目录。
-- `move_path(source, destination)`：同盘移动/重命名或跨盘安全迁移。
-- `recycle_path(path)`：移入 Windows 回收站。
-- `inspect_archive(path, pattern="*", max_entries=200)`（只读）：列出 `.zip/.whl/.docx/.xlsx/.pptx/.tar.gz` 内部成员、大小与时间。
-- `manage_archive(action="create"|"extract", archive_path, target_path, format="zip"|"tar.gz", exclude_dev_dirs=True)`：创建压缩包或安全解压（内置防覆盖与防路径穿越保护）。
+- `create_directory(path, parents=True)`、`copy_path(source, destination)`、`move_path(source, destination)`、`recycle_path(path)`（移入回收站）。
+- `inspect_archive(path, pattern="*", max_entries=200)`（只读）与 `manage_archive(action="create"|"extract", archive_path, target_path, format="zip"|"tar.gz", exclude_dev_dirs=True)`。
 
-## 五、终端、后台长任务与系统诊断（6 项）
+## 七、终端、后台长任务、网络与跨对话记忆（10 项）
 - `run_local_task(task="python_version"|"python_syntax"|"file_sha256", path=None)`（只读）：快速预设检查。
 - `run_command(command, cwd="", timeout_sec=60, shell="powershell"|"cmd")`：同步执行本地 PowerShell / cmd 命令（UTF-8 无乱码）。
-- `background_job_control(action="start"|"stop", command=None, job_id=None, cwd=None, shell="powershell"|"cmd")`：后台异步启动长耗时命令或整棵进程树安全停止。
-- `background_job_status(job_id=None, wait_seconds=0.0, tail_chars=8000)`（只读）：列出所有后台任务，或非阻塞等待并读取指定任务的最新输出尾部。
-- `system_diagnostics()`（只读）：查看 Windows 版本、CPU、内存占用、各盘剩余空间、显示器分辨率与本地开发工具版本。
-- `inspect_processes_ports(mode="ports"|"processes"|"both", port=None, name_filter=None, limit=40)`（只读）：排查本地监听端口占用与高内存进程。
-
-## 六、安全网页抓取、流式下载与跨对话持久记忆（4 项）
-- `http_fetch(url, method="GET"|"HEAD", headers=None, extract_text=True, max_chars=24000, timeout_seconds=20)`（只读）：自动走系统代理抓取公网网页正文或 JSON 接口（严格拦截本机与内网地址）。
-- `http_download(url, destination_path, overwrite=False, max_mb=50, timeout_seconds=60, headers=None)`：自动走系统代理、逐跳校验公网 IP 流式下载公开文件（1～200 MiB，如论文 PDF、补充材料或数据集）到授权目录并返回 SHA-256。
-- `memory_read(query=None, tag=None, key=None)`（只读）：按关键词、标签或键名检索跨对话持久保存的本机记忆笔记。
-- `memory_write(action="upsert"|"delete", key, content="", tags=None)`：新增、更新或删除跨对话本机记忆笔记。
+- `background_job_control(action="start"|"stop", command=None, job_id=None, cwd=None, shell="powershell"|"cmd")` 与 `background_job_status(job_id=None, wait_seconds=0.0, tail_chars=8000)`（只读）：后台异步长任务管理与日志流轮询。
+- `system_diagnostics()`（只读）与 `inspect_processes_ports(mode="ports"|"processes"|"both", port=None, name_filter=None, limit=40)`（只读）。
+- `http_fetch(url, ...)`（只读）与 `http_download(url, destination_path, overwrite=False, max_mb=50, ...)`（公网 IP 绑定防 SSRF 抓取与最大 200 MiB 流式下载）。
+- `memory_read(query=None, tag=None, key=None)`（只读）与 `memory_write(action="upsert"|"delete", key, content="", tags=None)`：跨对话持久记忆笔记。

@@ -3,14 +3,14 @@
 [![Release](https://img.shields.io/github/v/release/myklovenyzforever/gemini-local-mcp?label=Release)](https://github.com/myklovenyzforever/gemini-local-mcp/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6)](./README.en.md#supported-systems--clients)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](./requirements.txt)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-38%20(23%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-53%20%2F%2054%20(32%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](./LICENSE)
 
-[中文说明](./README.md) | [English README](./README.en.md) | [Changelog](./CHANGELOG.md) | [38-Tool Cheatsheet](./gemini-skill/TOOLS-CHEATSHEET.md)
+[中文说明](./README.md) | [English README](./README.en.md) | [Changelog](./CHANGELOG.md) | [54-Tool Cheatsheet](./gemini-skill/TOOLS-CHEATSHEET.md)
 
 > **Disclaimer**: This is an independent, unofficial open-source project built on Google's publicly documented **Gemini Connected Apps Model Context Protocol (MCP)** and **OAuth 2.1** specifications. It is not affiliated with or endorsed by Google.
 
-Bring a full-stack **Antigravity / Cursor-class local Windows agent workflow** to **Google Gemini Desktop (`Gemini.exe`), Gemini Web, and Gemini Mobile** — keeping your source code, native Word/Excel generation & Office/PDF reading, local & subfigure-cropped figure vision, dual-monitor screenshots, clipboard, SSRF-safe downloads, background jobs, and terminal execution strictly on your own Windows PC, paired with a **real-time Always-on-Top Picture-in-Picture (PiP) Execution HUD** and a **native Windows System Tray Resident Assistant (`tray_host.py`)**.
+Bring an **Antigravity Desktop-parity local Windows workbench** to **Google Gemini Desktop (`Gemini.exe`), Gemini Web, and Gemini Mobile** — featuring **automatic Shadow Checkpoints & visual Side-by-Side Diff revert, a sandboxed Deliverable & high-fidelity Office PDF Live Preview drawer, zero-extra-dependency Word/Excel/16:9 PowerPoint `.pptx` generation, `ripgrep`-accelerated search & code intelligence, single-confirmation staged change plans & concurrent checks, a zero-Playwright native Edge/Chrome CDP browser agent, local `Codex` / `StepCode` multi-model subagents (with isolated `git worktree`), guarded Win32 UI Automation, dynamic tool profiles, and an auto-detected Origin / Aspen Plus scientific connector**, paired with a **3-column Live Workbench HUD, Always-on-Top PiP step checklist, and native Windows System Tray assistant (`tray_host.py`)**.
 
 ---
 
@@ -51,22 +51,28 @@ Bring a full-stack **Antigravity / Cursor-class local Windows agent workflow** t
 | `pywin32` | `>=311` | Yes (Win32) | Windows Job Object process-tree management (`background_job_control`) & Win32 APIs. |
 | `pypdf` | `>=5.0.0` | Recommended | Enables `.pdf` outline & page-text extraction in `read_document` (degrades gracefully if omitted). |
 
-### 3. Optional Host Tools
-- **Git for Windows (`git.exe`)**: Required only when using `git_status_diff` (auto-detected from `PATH` or `Program Files\Git`).
-- **Built-in Windows Components (No install needed)**: `.NET System.Drawing` / `System.Windows.Forms` (screenshots, image scaling & clipboard), `System32\curl.exe`, `netstat.exe`, `tasklist.exe`.
+### 3. Optional Host Tools (Auto-Detected with Graceful Fallback)
+- **`ripgrep` (`rg.exe`)**: Accelerates `search_text` and `code_intel` ~100× when on `PATH` (falls back automatically to pure Python).
+- **Git for Windows (`git.exe`)**: Powers `git_status_diff` and isolated `subagent_dispatch(mode="worktree_code")` worktrees.
+- **Microsoft Edge or Google Chrome**: Ships built-in on Windows 10/11 and powers `browser_inspect` / `browser_act` over native CDP without Playwright.
+- **Microsoft Office (Word / Excel / PowerPoint)**: Powers high-fidelity `.pdf` export (`office_export`) and HUD Office PDF previews (falls back to offline structural HTML when Office is absent).
+- **Codex CLI (`codex.exe`), StepCode CLI (`step.exe`), `ruff`, `pyright`, `tsc`**: Used on demand by `subagent_dispatch` and `code_intel(action="diagnostics")`.
+- **OriginLab Origin / Aspen Plus**: Auto-detected via `HKCR` to expose the 54th tool `science_connector` on engineering PCs while staying hidden on generic setups.
+- **Built-in Windows Components (No install needed)**: `.NET System.Drawing` / `System.Windows.Forms` / `UIAutomationClient` (screenshots, subfigure cropping, clipboard, and `desktop_inspect`/`desktop_act` UI Automation), `System32\curl.exe`, `netstat.exe`, `tasklist.exe`.
 
 ---
 
-## 38 Full-Stack Local Tools Overview
+## 53 / 54 Full-Stack Local Tools Overview
 
 | Category | Count | Tools |
 | :--- | :---: | :--- |
-| **Code, File & Git Exploration (`readOnlyHint: true`)** | 11 | `list_directory`, `directory_tree`, `search_names`, `search_text`, `file_info`, `file_outline`, `read_text`, `read_files_batch`, `read_file_chunk`, `compare_files`, `git_status_diff` |
-| **Native Office/PDF Read-Write & SQLite** | 3 | `read_document` (`.docx`, `.xlsx`, `.csv`, `.tsv`, `.pptx`, `.pdf`), `write_document` (zero-extra-dep `.docx` with tables/images & `.xlsx` with formulas/freeze/filter), `query_sqlite` (strictly read-only URI + SQLite authorizer) |
-| **Multimodal Vision, Screen & Clipboard** | 4 | `view_image` (local images + embedded `.docx/.pptx/.zip` media + `crop_box` subfigure zoom), `capture_screen` (multi-monitor or window title), `read_clipboard` (text, files, or `Win+Shift+S` image), `write_clipboard` |
-| **Surgical Editing & Safe Archives** | 10 | `edit_text`, `apply_edits` (atomic up to 15 files with disk-full-safe rollback), `write_text`, `write_file_chunk`, `create_directory`, `copy_path`, `move_path`, `recycle_path`, `inspect_archive`, `manage_archive` |
-| **Terminal, Background Jobs & System Diagnostics** | 6 | `run_local_task`, `run_command`, `background_job_control`, `background_job_status`, `system_diagnostics`, `inspect_processes_ports` |
-| **Safe Web Fetch, Streaming Download & Memory** | 4 | `http_fetch`, `http_download` (system-proxy aware, per-hop IP-pinned SSRF protection up to 200 MiB + SHA-256), `memory_read`, `memory_write` |
+| **Task Progress, Shadow Checkpoints & Change Plans** | 6 | `task_progress`, `checkpoint_inspect`, `checkpoint_revert`, `plan_changes`, `apply_change_plan`, `run_checks` |
+| **Code Search, Code Intelligence & Git (`readOnlyHint: true`)** | 12 | `list_directory`, `directory_tree`, `search_names`, `search_text` (`rg`-accelerated), `code_intel` (`definition` / `references` / `diagnostics`), `file_info`, `file_outline`, `read_text`, `read_files_batch`, `read_file_chunk`, `compare_files`, `git_status_diff` |
+| **Live Deliverables, Native Office/PDF/PPTX & Science** | 5 (+1 opt) | `artifact_inspect` (live HUD preview), `read_document` (`.docx`, `.xlsx`, `.csv`, `.tsv`, `.pptx`, `.pdf`), `write_document` (native `.docx`, `.xlsx`, and **16:9 `.pptx`**), `office_export` (COM -> `.pdf`), `query_sqlite`; plus auto-detected `science_connector` (Origin / Aspen Plus) |
+| **Native CDP Browser Agent & Multimodal Vision** | 6 | `browser_inspect` (`open_snapshot` / `console_network` / `screenshot`), `browser_act` (`click` / `type` / `press` / `select` / `scroll`), `view_image` (`crop_box` support), `capture_screen`, `read_clipboard`, `write_clipboard` |
+| **Multi-Model Subagents & Guarded Win32 UIA** | 4 | `subagent_dispatch` (`codex` / `stepcode` with `ask`, `review`, `worktree_code`, `apply_worktree`), `subagent_status`, `desktop_inspect`, `desktop_act` (with Tray/HUD kill-switch) |
+| **Surgical Editing & Safe Archives** | 10 | `edit_text`, `apply_edits`, `write_text`, `write_file_chunk`, `create_directory`, `copy_path`, `move_path`, `recycle_path`, `inspect_archive`, `manage_archive` |
+| **Terminal, Background Jobs, Network & Memory** | 10 | `run_local_task`, `run_command`, `background_job_control`, `background_job_status`, `system_diagnostics`, `inspect_processes_ports`, `http_fetch`, `http_download`, `memory_read`, `memory_write` |
 
 ---
 
@@ -82,7 +88,7 @@ python -m venv .venv
 # Initialize config.json, safe starter file-scope.json (./pilot), and turnkey Keycloak realm/secret files
 .\scripts\init-config.ps1 -PublicUrl "https://mcp.yourdomain.com" -BootstrapIdentity
 
-# Run full offline unit & integration verification (all 38 tools + security + HUD)
+# Run full offline unit & integration verification (all 53/54 tools + checkpoints + browser + security + 3-column HUD)
 .\.venv\Scripts\python.exe .\verify_local.py
 ```
 

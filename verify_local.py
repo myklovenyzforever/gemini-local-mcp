@@ -31,8 +31,10 @@ import win32event
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+import power_browser
 import power_documents
 import power_http
+import power_science
 import power_windows
 import server as local_mcp
 from activity_monitor import SYSTEM_VERIFY_CONV_ID, ActivityHub, ActivityMonitorMiddleware, run_monitor_server
@@ -45,11 +47,20 @@ from server import BASE, MAX_CMD_STDERR_BYTES, MAX_CMD_STDOUT_BYTES, ScopeConfig
 
 URL = "http://127.0.0.1:17659/mcp"
 HEADERS = {"Accept": "application/json, text/event-stream"}
+CORE_TOOLS = {
+    "list_directory", "directory_tree", "search_names", "search_text", "file_info", "file_outline",
+    "read_text", "read_files_batch", "read_file_chunk", "create_directory", "copy_path", "edit_text",
+    "apply_edits", "write_text", "write_file_chunk", "move_path", "recycle_path", "run_local_task", "run_command",
+}
 POWER_TOOLS = {
     "read_document", "write_document", "view_image", "capture_screen", "read_clipboard", "write_clipboard", "compare_files",
     "git_status_diff", "inspect_archive", "manage_archive", "query_sqlite", "background_job_control",
     "background_job_status", "system_diagnostics", "inspect_processes_ports", "http_fetch", "http_download", "memory_read", "memory_write",
+    "checkpoint_inspect", "checkpoint_revert", "plan_changes", "apply_change_plan", "run_checks", "task_progress",
+    "artifact_inspect", "office_export", "browser_inspect", "browser_act", "subagent_dispatch", "subagent_status",
+    "code_intel", "desktop_inspect", "desktop_act",
 }
+OPEN_WORLD_TOOLS = {"http_fetch", "http_download", "run_checks", "browser_inspect", "browser_act", "subagent_dispatch"}
 
 
 def rpc(client, method, params, *, token=None, version=None):
@@ -859,6 +870,21 @@ def verify_v11_units():
     print("v1.1 stability checks passed for rollback, offline paths, routing, cancellation, background saves, HUD security and SSE reconnection/shutdown.")
 
 
+def verify_v20_units():
+    async def verify_without_science():
+        with tempfile.TemporaryDirectory(dir=BASE) as temp, patch(
+            "power_science.has_science_software",
+            return_value={"available": False, "origin": False, "aspen": False},
+        ):
+            async with Client(create_server(None, Path(temp))) as client:
+                tools = await client.list_tools()
+                expected = CORE_TOOLS | POWER_TOOLS
+                assert len(tools) == 53 and {tool.name for tool in tools} == expected
+
+    asyncio.run(verify_without_science())
+    print("v2.0 tool registration passed with exactly 53 tools when scientific software is unavailable.")
+
+
 def verify_power_tools_integration(call, root: Path):
     root.mkdir()
     png = _png_fixture()
@@ -1173,11 +1199,229 @@ def _verify_job_hud(client, call, cwd: str, hud_url: str, headers: dict):
         assert finished["finished_at"] >= finished["started_at"] and finished["stdout"] == live["stdout"]
 
 
+def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_rel, subdir_path):
+    hud_html = client.get(hud_url + "/").raise_for_status().text
+
+    def structured(tool, **arguments):
+        result = call(tool, **arguments)
+        assert not result.get("isError"), result
+        return result["structuredContent"]
+
+    scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", hud_html, re.IGNORECASE | re.DOTALL)
+    assert scripts, "The HUD did not contain an inline script."
+    node = shutil.which("node")
+    if node:
+        with tempfile.TemporaryDirectory(prefix="mcp-hud-js-") as temp:
+            for index, script in enumerate(scripts):
+                script_path = Path(temp) / f"hud-{index}.js"
+                script_path.write_text(script, encoding="utf-8")
+                checked = subprocess.run(
+                    [node, "--check", str(script_path)], capture_output=True, text=True, timeout=30,
+                )
+                assert checked.returncode == 0, checked.stderr or checked.stdout
+    for marker in ("inspector", "set-profile", "toggle-desktop", "checkpoints", "artifacts"):
+        assert marker in hud_html, marker
+
+    progress = structured(
+        "task_progress", focus="v2.0 验收",
+        steps=[{"title": "步骤一", "status": "done"}, {"title": "步骤二", "status": "in_progress"}],
+    )
+    assert progress["focus"] == "v2.0 验收" and len(progress["steps"]) == 2
+    state = client.get(hud_url + "/api/state").raise_for_status().json()
+    assert state["progress"]["focus"] == "v2.0 验收" and len(state["progress"]["steps"]) == 2
+
+    widget_path = f"{subdir_rel}/widget.html"
+    widget_content = "<!doctype html><meta charset='utf-8'><title>v2.0 artifact</title><h1>Sandbox OK</h1>\n"
+    checkpoints_before = structured("checkpoint_inspect", action="list")["count"]
+    structured("write_text", path=widget_path, text=widget_content)
+    checkpoints_after = structured("checkpoint_inspect", action="list")
+    assert checkpoints_after["count"] > checkpoints_before
+    assert any(
+        any(Path(change.get("path", "")).name == "widget.html" for change in snapshot.get("files", []))
+        for snapshot in checkpoints_after["snapshots"]
+    )
+
+    artifacts = structured("artifact_inspect", action="list")["artifacts"]
+    artifact = next(
+        (item for item in artifacts if Path(item.get("abs_path", "")).name == "widget.html"), None,
+    )
+    assert artifact is not None and artifact["preview_url"]
+    preview = client.get(hud_url + artifact["preview_url"])
+    assert preview.status_code == 200 and preview.content == widget_content.encode("utf-8")
+    csp = preview.headers.get("Content-Security-Policy", "")
+    assert "sandbox allow-scripts" in csp and "frame-ancestors" in csp
+    assert "X-Frame-Options" not in preview.headers
+    tampered_url, replacements = re.subn(r"([?&]cap=)[^&]+", r"\g<1>tampered", artifact["preview_url"])
+    assert replacements == 1 and client.get(hud_url + tampered_url).status_code == 403
+
+    plan_originals = {
+        f"{subdir_rel}/plan-a.txt": "alpha\n",
+        f"{subdir_rel}/plan-b.txt": "beta\n",
+    }
+    for path, text in plan_originals.items():
+        structured("write_text", path=path, text=text)
+    plan = structured(
+        "plan_changes", title="v2.0 atomic plan",
+        operations=[
+            {"op": "edit", "path": path, "edits": [{"target": text.strip(), "replacement": text.strip() + " updated"}]}
+            for path, text in plan_originals.items()
+        ],
+    )
+    assert plan["file_count"] == 2 and plan["operations_count"] == 2
+    assert all((subdir_path / Path(path).name).read_text(encoding="utf-8") == text for path, text in plan_originals.items())
+    applied = structured("apply_change_plan", plan_id=plan["plan_id"], expected_sha256=plan["expected_sha256"])
+    assert applied["applied"] and applied["file_count"] == 2 and applied["checkpoint_id"]
+    try:
+        assert (subdir_path / "plan-a.txt").read_text(encoding="utf-8") == "alpha updated\n"
+        assert (subdir_path / "plan-b.txt").read_text(encoding="utf-8") == "beta updated\n"
+        detail = client.post(
+            hud_url + "/api/checkpoints/show", json={"checkpoint_id": applied["checkpoint_id"]}, headers=hud_headers,
+        ).raise_for_status().json()
+        assert detail["ok"] and detail["side_by_side"] and all(
+            {"left", "right"}.issubset(row) for row in detail["side_by_side"]
+        )
+    finally:
+        reverted = structured("checkpoint_revert", checkpoint_id=applied["checkpoint_id"])
+    assert reverted["reverted"] and all(
+        (subdir_path / Path(path).name).read_text(encoding="utf-8") == text for path, text in plan_originals.items()
+    )
+
+    deck_path = f"{subdir_rel}/deck.pptx"
+    deck_spec = [{
+        "title": "汇报", "subtitle": "v2.0", "bullets": ["要点A"],
+        "table": [["K", "V"], ["1", "2"]], "notes": "备注",
+    }]
+    written_deck = structured("write_document", path=deck_path, slides=deck_spec)
+    assert written_deck["slide_count"] == 1
+    deck = structured("read_document", path=deck_path)
+    assert deck["total_slides"] == 1 and deck["slides"][0]["title"] == "汇报"
+    assert deck["slides"][0]["table_rows"] == [deck_spec[0]["table"]]
+    assert deck["slides"][0]["notes"] == "备注"
+
+    source_name = "v20_sample.py"
+    source_rel = f"{subdir_rel}/{source_name}"
+    source_content = (
+        "def v20_add(left, right):\n"
+        "    return left + right\n\n"
+        "V20_RESULT = v20_add(1, 2)\n"
+        "print(V20_RESULT)\n"
+    )
+    structured("write_text", path=source_rel, text=source_content)
+    matches = structured("search_text", query="v20_add", file_glob="*.py")["matches"]
+    assert any(Path(item["file"]).name == source_name for item in matches)
+    definitions = structured("code_intel", action="definition", path=source_rel, symbol="v20_add")
+    assert definitions["definitions"] and any(
+        Path(item["path"]).name == source_name for item in definitions["definitions"]
+    )
+    references = structured("code_intel", action="references", path=source_rel, symbol="v20_add")
+    assert len(references["references"]) >= 2
+    diagnostics = structured("code_intel", action="diagnostics", path=source_rel)
+    assert not [item for item in diagnostics["diagnostics"] if item["severity"] == "error"], diagnostics
+    checks = structured(
+        "run_checks", shell="powershell", timeout_sec=30,
+        commands=[
+            {
+                "name": "python-syntax", "cwd": subdir_rel,
+                "command": f'& "{sys.executable}" -c "import pathlib; compile(pathlib.Path(\'{source_name}\').read_text(encoding=\'utf-8\'), \'{source_name}\', \'exec\'); print(\'syntax-ok\')"',
+            },
+            {"name": "shell-output", "cwd": subdir_rel, "command": "Write-Output 'checks-ok'"},
+        ],
+    )
+    assert checks["passed_count"] == checks["total"] == 2, checks
+
+    try:
+        power_browser.detect_browser()
+    except ToolError:
+        browser_available = False
+    else:
+        browser_available = True
+    if browser_available:
+        session_id = f"v20-{secrets.token_hex(6)}"
+        try:
+            snapshot = structured(
+                "browser_inspect", action="open_snapshot", url=hud_url + "/",
+                session_id=session_id, headless=True,
+            )
+            assert snapshot["title"] and snapshot["elements"]
+        finally:
+            closed = structured("browser_act", action="close", session_id=session_id)
+        assert closed["closed"] and closed["status"] == "closed"
+        browser_status = structured("browser_inspect", action="status")
+        assert browser_status["count"] == 0 and not any(
+            session.get("session_id") == session_id for session in browser_status["sessions"]
+        )
+
+    windows = structured("desktop_inspect", action="windows")
+    assert isinstance(windows.get("windows"), list)
+    disabled = client.post(
+        hud_url + "/api/settings", json={"desktop_enabled": False}, headers=hud_headers,
+    ).raise_for_status().json()
+    assert disabled["ok"] and disabled["settings"]["desktop_enabled"] is False
+    try:
+        blocked = call("desktop_act", action="focus", window_title="Notepad")
+        assert blocked.get("isError") is True, blocked
+    finally:
+        restored_desktop = client.post(
+            hud_url + "/api/settings", json={"desktop_enabled": True}, headers=hud_headers,
+        ).raise_for_status().json()
+    assert restored_desktop["ok"] and restored_desktop["settings"]["desktop_enabled"] is True
+
+    subagents = structured("subagent_status")
+    assert isinstance(subagents.get("subagents"), list)
+
+    def tool_names():
+        response = rpc(client, "tools/list", {}, token=token, version=version).raise_for_status().json()
+        return {tool["name"] for tool in response["result"]["tools"]}
+
+    full_names = tool_names()
+    if "science_connector" in full_names:
+        science = structured("science_connector", app="origin", action="probe")
+        assert science["available"] is True
+
+    with client.stream("GET", hud_url + "/events", timeout=10) as stream:
+        lines = stream.raise_for_status().iter_lines()
+        initial_line = next(lines)
+        assert initial_line.startswith("data: ") and json.loads(initial_line[6:])["type"] == "state"
+
+        def wait_for_settings(profile):
+            for line in lines:
+                if not line.startswith("data: "):
+                    continue
+                event = json.loads(line[6:])
+                settings = event.get("settings") or {}
+                payload_settings = (event.get("payload") or {}).get("settings") or {}
+                if (
+                    event.get("type") == "settings" and settings.get("tool_profile") == profile
+                    and payload_settings.get("tool_profile") == profile
+                ):
+                    return event
+            raise AssertionError(f"The SSE stream closed before publishing the {profile} settings event.")
+
+        try:
+            changed = client.post(
+                hud_url + "/api/settings", json={"tool_profile": "coding"}, headers=hud_headers,
+            ).raise_for_status().json()
+            assert changed["ok"] and changed["settings"]["tool_profile"] == "coding"
+            settings_event = wait_for_settings("coding")
+            assert settings_event["settings"] == settings_event["payload"]["settings"]
+            coding_names = tool_names()
+            assert len(coding_names) == 43 and "desktop_act" not in coding_names
+            assert coding_names < full_names
+        finally:
+            restored = client.post(
+                hud_url + "/api/settings", json={"tool_profile": "all"}, headers=hud_headers,
+            ).raise_for_status().json()
+            assert restored["ok"] and restored["settings"]["tool_profile"] == "all"
+    assert tool_names() == full_names
+    print("v2.0 suite passed for HUD syntax, progress, checkpoints, artifacts/CSP, atomic plans, PPTX, code intel, checks, browser, desktop safety, subagents, science, and dynamic profiles/SSE.")
+
+
 def main():
     verify_all_drives_policy()
     verify_conversation_engine()
     verify_power_tools_units()
     verify_v11_units()
+    verify_v20_units()
 
     token = secrets.token_urlsafe(32)
     suffix = secrets.token_hex(6)
@@ -1190,7 +1434,7 @@ def main():
         env={**os.environ, "GEMINI_MCP_PILOT_TEST_TOKEN": token},
     )
     try:
-        with httpx2.Client(trust_env=False, timeout=20) as client:
+        with httpx2.Client(trust_env=False, timeout=90) as client:
             init = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "local-check", "version": "2"}}
             for _ in range(50):
                 if server.poll() is not None:
@@ -1212,32 +1456,13 @@ def main():
             print(f"Authentication, MCP handshake ({version}), and server instructions passed.")
 
             tools = rpc(client, "tools/list", {}, token=token, version=version).raise_for_status().json()["result"]["tools"]
-            expected_tools = {
-                "list_directory",
-                "directory_tree",
-                "search_names",
-                "search_text",
-                "file_info",
-                "file_outline",
-                "read_text",
-                "read_files_batch",
-                "read_file_chunk",
-                "create_directory",
-                "copy_path",
-                "edit_text",
-                "apply_edits",
-                "write_text",
-                "write_file_chunk",
-                "move_path",
-                "recycle_path",
-                "run_local_task",
-                "run_command",
-            }
-            expected_tools |= POWER_TOOLS
-            assert len(tools) == 38 and {tool["name"] for tool in tools} == expected_tools, [t["name"] for t in tools]
+            expected_tools = CORE_TOOLS | POWER_TOOLS
+            if power_science.has_science_software().get("available") is True:
+                expected_tools.add("science_connector")
+            assert len(tools) == len(expected_tools) and {tool["name"] for tool in tools} == expected_tools, [t["name"] for t in tools]
             for tool in tools:
                 if tool["name"] in POWER_TOOLS:
-                    assert tool["annotations"]["openWorldHint"] == (tool["name"] in {"http_fetch", "http_download"}), tool
+                    assert tool["annotations"]["openWorldHint"] == (tool["name"] in OPEN_WORLD_TOOLS), tool
                 if tool["name"] in {"write_document", "http_download"}:
                     assert tool["annotations"]["destructiveHint"] == (tool["name"] == "write_document"), tool
 
@@ -1373,7 +1598,9 @@ def main():
             assert client.post(hud_url + "/api/conversations/delete", json={"conv_id": cid},
                                headers=hud_headers).raise_for_status().json()["ok"]
 
-            print(f"All {len(expected_tools)} tools, multi-conversation HUD APIs, UTF-8 PowerShell terminal, and security checks passed.")
+            verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir, subdir_path)
+
+            print(f"All {len(expected_tools)} tools, multi-conversation HUD APIs, UTF-8 PowerShell terminal, v2.0 regression suite, and security checks passed.")
     finally:
         server.terminate()
         server.wait(timeout=10)

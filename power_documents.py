@@ -1,3 +1,4 @@
+import base64
 import csv
 import io
 import math
@@ -5,6 +6,7 @@ import posixpath
 import re
 import unicodedata
 import zipfile
+import zlib
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -21,6 +23,7 @@ SHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PACKAGE_NS = "http://schemas.openxmlformats.org/package/2006"
 DRAW_NS = "http://schemas.openxmlformats.org/drawingml/2006"
+PRESENTATION_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 OFFICE_TYPE = "application/vnd.openxmlformats-officedocument"
 EMU_PER_INCH = 914_400
 _INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
@@ -300,7 +303,36 @@ def _presentation(package: zipfile.ZipFile, start_page: int, end_page: int) -> d
             ])
             for table in slide_tables
         ]
-        slides.append({"number": number, "text": text, "tables": tables, "notes": _slide_notes(package, member, number)})
+        title = subtitle = ""
+        body_parts = []
+        for shape in slide.findall(".//{*}sp"):
+            shape_text = "\n".join(
+                value for paragraph in shape.findall(".//{*}p") if (value := _text(paragraph).strip())
+            )
+            if not shape_text:
+                continue
+            properties = shape.find(".//{*}cNvPr")
+            placeholder = shape.find(".//{*}ph")
+            shape_name = _attr(properties, "name") if properties is not None else ""
+            placeholder_type = _attr(placeholder, "type", "obj") if placeholder is not None else ""
+            if placeholder_type in ("title", "ctrTitle") or shape_name == "Title":
+                title = shape_text
+            elif placeholder_type == "subTitle" or shape_name == "Subtitle":
+                subtitle = shape_text
+            else:
+                body_parts.append(shape_text)
+        table_rows = [
+            [
+                ["\n".join(_text(p) for p in cell.findall(".//{*}p")) for cell in row.findall("{*}tc")]
+                for row in table.findall("{*}tr")
+            ]
+            for table in slide_tables
+        ]
+        slides.append({
+            "number": number, "title": title, "subtitle": subtitle, "body": "\n".join(body_parts),
+            "text": text, "tables": tables, "table_rows": table_rows,
+            "notes": _slide_notes(package, member, number),
+        })
     return {
         "format": "pptx", "total_slides": len(members), "slides": slides,
         "embedded_images": _media(package, "ppt/media/"),
@@ -738,13 +770,446 @@ def _write_word(package: zipfile.ZipFile, files: ScopedFiles, title: str, blocks
     return image_count
 
 
+_PPT_A = DRAW_NS + "/main"
+_PPT_SLIDE_WIDTH = 12_192_000
+_PPT_SLIDE_HEIGHT = 6_858_000
+
+
+def _ppt_element(parent: ET.Element, tag: str, **attrs) -> ET.Element:
+    return ET.SubElement(parent, tag, {key.replace("__", ":"): str(value) for key, value in attrs.items()})
+
+
+def _ppt_root(tag: str) -> ET.Element:
+    return ET.Element(tag, {
+        "xmlns:a": _PPT_A, "xmlns:r": REL_NS, "xmlns:p": PRESENTATION_NS,
+    })
+
+
+def _ppt_paragraph(
+    parent: ET.Element, text: str, *, size: int = 1800, bold: bool = False,
+    color: str = "263244", align: str = "l", space_after: int = 600,
+) -> ET.Element:
+    paragraph = _ppt_element(parent, "a:p")
+    properties = _ppt_element(paragraph, "a:pPr", algn=align)
+    _ppt_element(_ppt_element(properties, "a:lnSpc"), "a:spcPct", val="110000")
+    _ppt_element(properties, "a:spcAft").append(ET.Element("a:spcPts", val=str(space_after)))
+    run = _ppt_element(paragraph, "a:r")
+    run_properties = _ppt_element(run, "a:rPr", lang="en-US", sz=str(size), b="1" if bold else "0")
+    _ppt_element(_ppt_element(run_properties, "a:solidFill"), "a:srgbClr", val=color)
+    _ppt_element(run_properties, "a:latin", typeface="Calibri")
+    _ppt_element(run, "a:t", xml__space="preserve").text = _xml_text(text)
+    return paragraph
+
+
+def _ppt_sp_tree(parent: ET.Element) -> ET.Element:
+    tree = _ppt_element(parent, "p:spTree")
+    group_properties = _ppt_element(tree, "p:nvGrpSpPr")
+    _ppt_element(group_properties, "p:cNvPr", id="1", name="")
+    _ppt_element(group_properties, "p:cNvGrpSpPr")
+    _ppt_element(group_properties, "p:nvPr")
+    transform = _ppt_element(_ppt_element(tree, "p:grpSpPr"), "a:xfrm")
+    _ppt_element(transform, "a:off", x="0", y="0")
+    _ppt_element(transform, "a:ext", cx="0", cy="0")
+    _ppt_element(transform, "a:chOff", x="0", y="0")
+    _ppt_element(transform, "a:chExt", cx="0", cy="0")
+    return tree
+
+
+def _ppt_text_box(
+    tree: ET.Element, shape_id: int, name: str, box: tuple[int, int, int, int],
+    paragraphs: list[dict], *, anchor: str = "t",
+) -> None:
+    if not paragraphs:
+        return
+    shape = _ppt_element(tree, "p:sp")
+    properties = _ppt_element(shape, "p:nvSpPr")
+    _ppt_element(properties, "p:cNvPr", id=str(shape_id), name=name)
+    _ppt_element(properties, "p:cNvSpPr", txBox="1")
+    _ppt_element(properties, "p:nvPr")
+    shape_properties = _ppt_element(shape, "p:spPr")
+    transform = _ppt_element(shape_properties, "a:xfrm")
+    x, y, cx, cy = box
+    _ppt_element(transform, "a:off", x=str(x), y=str(y))
+    _ppt_element(transform, "a:ext", cx=str(cx), cy=str(cy))
+    _ppt_element(_ppt_element(shape_properties, "a:prstGeom", prst="rect"), "a:avLst")
+    _ppt_element(shape_properties, "a:noFill")
+    _ppt_element(_ppt_element(shape_properties, "a:ln"), "a:noFill")
+    body = _ppt_element(shape, "p:txBody")
+    body_properties = _ppt_element(
+        body, "a:bodyPr", wrap="square", lIns="91440", rIns="91440",
+        tIns="45720", bIns="45720", anchor=anchor,
+    )
+    _ppt_element(body_properties, "a:normAutofit")
+    _ppt_element(body, "a:lstStyle")
+    for paragraph in paragraphs:
+        _ppt_paragraph(body, **paragraph)
+
+
+def _ppt_table(
+    tree: ET.Element, shape_id: int, box: tuple[int, int, int, int], rows: list[list],
+) -> None:
+    if not rows:
+        return
+    columns = max(len(row) for row in rows)
+    if not 1 <= columns <= 16 or len(rows) > 50:
+        raise ToolError("PPTX tables support at most 16 columns and 50 rows.")
+    frame = _ppt_template(_PPT_TABLE_FRAME_Z64)
+    frame.set("xmlns:a", _PPT_A)
+    frame.set("xmlns:p", PRESENTATION_NS)
+    properties = frame.find(".//{http://schemas.openxmlformats.org/presentationml/2006/main}cNvPr")
+    if properties is not None:
+        properties.set("id", str(shape_id))
+        properties.set("name", "Data Table")
+    transform = frame.find("{http://schemas.openxmlformats.org/presentationml/2006/main}xfrm")
+    if transform is None:
+        raise ToolError("The table template has no transform.")
+    x, y, cx, cy = box
+    transform.find("{http://schemas.openxmlformats.org/drawingml/2006/main}off").attrib.update(x=str(x), y=str(y))
+    transform.find("{http://schemas.openxmlformats.org/drawingml/2006/main}ext").attrib.update(cx=str(cx), cy=str(cy))
+    table = frame.find(".//{http://schemas.openxmlformats.org/drawingml/2006/main}tbl")
+    if table is None:
+        raise ToolError("The table template has no table.")
+    table_properties = table.find("{http://schemas.openxmlformats.org/drawingml/2006/main}tblPr")
+    for child in list(table_properties):
+        if child.tag == "{http://schemas.openxmlformats.org/drawingml/2006/main}tableStyleId":
+            table_properties.remove(child)
+    grid = table.find("{http://schemas.openxmlformats.org/drawingml/2006/main}tblGrid")
+    grid_template = next(iter(grid))
+    for child in list(grid):
+        grid.remove(child)
+    column_width = max(1, cx // columns)
+    for _ in range(columns):
+        column = ET.fromstring(ET.tostring(grid_template))
+        column.set("w", str(column_width))
+        for extension in column.findall("{http://schemas.openxmlformats.org/drawingml/2006/main}extLst"):
+            column.remove(extension)
+        grid.append(column)
+    row_template = table.find("{http://schemas.openxmlformats.org/drawingml/2006/main}tr")
+    cell_template = row_template.find("{http://schemas.openxmlformats.org/drawingml/2006/main}tc")
+    for child in list(table):
+        if child.tag == "{http://schemas.openxmlformats.org/drawingml/2006/main}tr":
+            table.remove(child)
+    font_size = 1200 if len(rows) <= 14 and columns <= 8 else 1000
+    row_height = max(1, cy // len(rows))
+    for row_index, values in enumerate(rows):
+        row = ET.fromstring(ET.tostring(row_template))
+        row.set("h", str(row_height))
+        for extension in row.findall("{http://schemas.openxmlformats.org/drawingml/2006/main}extLst"):
+            row.remove(extension)
+        for child in list(row):
+            if child.tag == "{http://schemas.openxmlformats.org/drawingml/2006/main}tc":
+                row.remove(child)
+        for value in [*values, *([None] * (columns - len(values)))]:
+            if value is not None and not isinstance(value, (str, int, float, bool)):
+                raise ToolError("PPTX table cells must contain text, numbers, booleans, or null.")
+            cell = ET.fromstring(ET.tostring(cell_template))
+            body = cell.find("{http://schemas.openxmlformats.org/drawingml/2006/main}txBody")
+            paragraph = body.find("{http://schemas.openxmlformats.org/drawingml/2006/main}p")
+            text_node = paragraph.find(".//{http://schemas.openxmlformats.org/drawingml/2006/main}t")
+            text_node.text = _xml_text(str(value) if value is not None else "")
+            text_node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            run_properties = paragraph.find(".//{http://schemas.openxmlformats.org/drawingml/2006/main}rPr")
+            run_properties.set("sz", str(font_size))
+            run_properties.set("b", "1" if row_index == 0 else "0")
+            for fill in run_properties.findall("{http://schemas.openxmlformats.org/drawingml/2006/main}solidFill"):
+                run_properties.remove(fill)
+            fill = ET.Element("{http://schemas.openxmlformats.org/drawingml/2006/main}solidFill")
+            ET.SubElement(fill, "{http://schemas.openxmlformats.org/drawingml/2006/main}srgbClr", {
+                "val": "FFFFFF" if row_index == 0 else "263244",
+            })
+            run_properties.insert(0, fill)
+            cell_properties = cell.find("{http://schemas.openxmlformats.org/drawingml/2006/main}tcPr")
+            for child in list(cell_properties):
+                cell_properties.remove(child)
+            cell_fill = ET.SubElement(cell_properties, "{http://schemas.openxmlformats.org/drawingml/2006/main}solidFill")
+            ET.SubElement(cell_fill, "{http://schemas.openxmlformats.org/drawingml/2006/main}srgbClr", {
+                "val": "24567B" if row_index == 0 else ("EEF3F8" if row_index % 2 == 0 else "FFFFFF"),
+            })
+            row.append(cell)
+        table.append(row)
+    tree.append(frame)
+
+
+def _ppt_picture(
+    tree: ET.Element, shape_id: int, relation: str, box: tuple[int, int, int, int],
+) -> None:
+    picture = _ppt_element(tree, "p:pic")
+    properties = _ppt_element(picture, "p:nvPicPr")
+    _ppt_element(properties, "p:cNvPr", id=str(shape_id), name="Slide Image", descr="Embedded slide image")
+    _ppt_element(properties, "p:cNvPicPr")
+    _ppt_element(properties, "p:nvPr")
+    fill = _ppt_element(picture, "p:blipFill")
+    _ppt_element(fill, "a:blip", r__embed=relation)
+    _ppt_element(_ppt_element(fill, "a:stretch"), "a:fillRect")
+    shape_properties = _ppt_element(picture, "p:spPr")
+    transform = _ppt_element(shape_properties, "a:xfrm")
+    x, y, cx, cy = box
+    _ppt_element(transform, "a:off", x=str(x), y=str(y))
+    _ppt_element(transform, "a:ext", cx=str(cx), cy=str(cy))
+    _ppt_element(_ppt_element(shape_properties, "a:prstGeom", prst="rect"), "a:avLst")
+
+
+_PPT_THEME_Z64 = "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"
+_PPT_MASTER_Z64 = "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"
+_PPT_LAYOUT_Z64 = "eNrFV8tu20YU/RWCe4bz4kuIDIgUWRRQnSBOP4AmKYkoOSSGY0VKkEWBAq4XQdBFiy6DItvAy6BI0L+R3f5Fh29KUY3UVduNNHM595z7OLocPaQFGBVJOPM32QWX1mlCi5GwjeUl5/lIVYtgGaV+8SDLIyqezjOW+lxs2ULNWVRElPs8zmiaqAgAXU39mModDPwcmJD5z2K6OIyAPkFI44BlRTbnD4IsVbP5PA6iFkMgQLKHgD8PIc+eRSzPYspLENCA8E0ejWUe8ySSpSpfthIGKJ88LAsXnCWhRP1UmG7eXP7xy8/bXz/cfnt9e3XZHCjypyyK6jVdfcHys/wxa3xPV4+ZFIclWoMhS2r3rDnbWuiqXqsHkBb9Bo7Wc5bWK5GYtB7LQJY21adam6M1l4LaHuw8CJaPDnsES/eQj9rTqXthlIm3cR/KGMk7VZPqelaxzQrex3nB4rH8wvOQrbkeUTyxUgiwiWK7xFI8hE0XGZ6DsP6yQkCjgEWVHr8MK6IXpm1jODFdRZtOHMV1J5piERcqBENiIkPzNNt42acjSPtVFYraRd4l0Re7yGdZ8E0h0Uw0pGqk2nv0idPOO182kgo4e1qrqm9qeUjdL1rx152FGiIA1N2CEIkq4E+6bEFSnyn7Jupl6OBw94qOka/tLNzUMOdiJXrm02CZsbF83uEnBT/jmyRqdqsElmL1kwWtcmv6GUbzJ8JcPB/LOhgSNw7tbgcsr7+arJnwT3y6GMvPl4pzKgsOPqv2EVW+PusC4ifbVz9uLz/cvHu7ffvd7ceffv/th5vrV7dX39cau3nzfvvxdc3X9rjlz5satJmrQwXfrWTcKnl7dd2IGf1rYrbB1J06tqNAS4PKlGBHwURoW9gBwLptTE3wf4i5uDhvxByH6x3PfyZqrAMEsHm3qKGuaYaO/r6o71Ry6rNZNehiGop3XLXcV/f5xWlGoxZnoPUygwNabzaoxyeagcB9SfZ/UGhIgnuSulr3I4HmHgkekpCeBGID6vdm0fdYyJBFG7CYyDSPxqINWfSeBSGznlZHYdGHLMaAxSAYHY3FGLKYPUtJQY7GYg5ZrAGLrhnH6771X70Zupl9r5eDun/B6wc+GAx827Z05Ji2YkPiKWRqGcrE0zXF0zAhjm1OHOzWAx8PB/7KT8R8QJjo0DIt1I/UdqqDvakurqLNUE/YV37+aNWUSdx4ecScypiLO3I/1ftz6s6/gJM/AUXR6fI="
+
+_PPT_TABLE_FRAME_Z64 = "eNrdVllu2zAQvYqg7zLiJpEyYgNagwBBESToAWRJtoVKokCxsdMgd2n/eoiep+gxSluL7SxN+hO09Y+HI87jezNPpk/rFk6WMmlWRRrLpMqNTVXW7USnp+ZKqWZiWW26yqukPRFNXuunCyGrROmlXFqNzNu8VokqRF2VFobQsaqkqM0RBr0GJpPJuqiXTyPgRwhVkUrRioU6SUVlicWiSPMBQyMg+gCBvA6hEetcNqKo1RYEdiCz022H6puzgx5dyi6bvr+5lEaRTU1qGrV+MDV/fv3248t3g+zq0CTfqItWjbHxSRZT8y6OsW9HMQWxjgCFPgV+RF0QY8IjzOIAE+d+h4Anqcx33T3PdgfdhR4hAfMIiCMHARr6PvBcGAPmeSyGfsxszO9Nw5qdWv2h+2hHxRqZjyIea0NHnrgQ6cfWqMWZbKYmGsCfKd02a4j28uGB/JBiD7PQB35ItASfB4ATD4HYiaIgxpQSjDr5ZFKJTCu/SUp9sI1cblPosj2DQR48ltcxsJ6f3GYhq06nnr2x0eCYQf0xjduD2NoPLtV7bMi7fKo3Yc1k2GQdQ/atO1qEiUo6+X/8NqhkXua9n9S8HANtvUUhW3Ul1rupzJM66+N+z7bwWt2W+Xk2u7MDrDlTD7AocgAlFAMfUg647YeBG4coIN59Z5Wjwj61PW88+kwW2SCvyAJRGut9R37nfDfkPiQwBE7EPUARZcBDjAHihRgSn6LYs0fni3IYPWY2wsTmiL7g7JHQW7KjNrEp59h+PTnrUSOVNFZ76/W53kNq44vstovnOtKT761Ztmo3p2HddF/9pKTeWCb1cmrmNfhwbRpJqS52688rELwfDa5m8B3sOfXceoS8zi4TmVyNQH3hCNQDD7qbQdoBY5V2fK0jSW8oDb2ttKe9BUMEuR+6gKMo3P5u69cvtF3gOQGhnPGQY2/wlhTrwVvEgQ6kkFH+ormU/BuchP5fJ6F/3EmMu8x2ifMqJ1njdWM9uMaOM/3td/h3YfYLA4s9pA=="
+_PPT_NOTES_THEME_Z64 = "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"
+_PPT_NOTES_MASTER_Z64 = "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"
+_PPT_NOTES_SLIDE_Z64 = "eNqtVb1u2zAQ3gv0HQTuCiVLThwjduDfIkDqBHHyAKxEW0IlkiVpx06RoegQdAiydenSoSg6FOjQoSj68zR1/RolKclKmgTJkEUkj7y77/uOPG1tz9LEmmIuYkoawF1zgIVJQMOYjBvg6LBv14AlJCIhSijBDTDHAmw3Hz/aYnVCJRaW8ieijhogkpLVIRRBhFMk1ijDRO2NKE+RVEs+hiFHxypumsCK46zDFMUE5P78Pv50NIoD3KXBJMVEZkE4TpBU2EUUM1FEY/eJxjgWKozxvgKpqbgFwyTUo2CHHGM9I9MnnA3ZPjfbg+k+t+JQKQYsglIlDID5Rn4MZk5mAv9zHxdTVJ+NeKpHxc2aNYCSf66/UNvwTFpBZgxKaxDt3XA2iHo3nIZFAngpqWaVgbtOp1LQWXz/sXz1ZfnmbPHu9+L1xeL8/Z9f58vPHy13RbSgINguDZ4Li1BFMVOEHlCZzzoRImPcEgwHxpTJsXLPNNIjiyw5Zyq1SMKddAwK3fQuvIxWsELUjMftbLwVmw9nf79+KklU7iZxN85nNJwDlWdWHr8dLavLWVs56Fza0RhRPRFyKOcJNgumPwYNVwQSpJ8gJvbREFgokbtmfRLZnUFWctkcqBdo6Wi60NKU27hjEu4jjg5WUTKvMkoWNbsgzAAu0N1DVb9QNbsgy59vFxffSm29h9BW3YHBJFWt56QBXkwQl5jnUlcfTupREhpCLx130/W6bs/utvwN26/0qnar67Rsx6u1nFbFqfjdjVOwghaHmChwVwt1s8SWSGUnwYisHqpsumW1RrrLPES94OVWpfrGrpD5zJrwWFFstzfXK51a2267ft/2u5sbdqu/XrX7Vc/3O+1aq+P1TnXrc/16wLHpijth0U9d/1pHTeOAU0FHci2gad6aIaPHmDMam+7sOnmLn6JEVd3xfWXyvKL8ClsxGrSw7LpBwp8itjc1t0clU9XvGBNTv4/88pRHYP4rav4Dgf5LWw=="
+
+
+def _ppt_template(data: str) -> ET.Element:
+    return ET.fromstring(zlib.decompress(base64.b64decode(data)))
+
+
+def _ppt_theme() -> ET.Element:
+    return _ppt_template(_PPT_THEME_Z64)
+
+
+def _ppt_master() -> ET.Element:
+    return _ppt_template(_PPT_MASTER_Z64)
+
+
+def _ppt_layout() -> ET.Element:
+    return _ppt_template(_PPT_LAYOUT_Z64)
+
+
+def _ppt_placeholder(
+    tree: ET.Element, shape_id: int, name: str, placeholder_type: str, index: int,
+    box: tuple[int, int, int, int], paragraphs: list[dict] | None = None,
+) -> None:
+    shape = _ppt_element(tree, "p:sp")
+    properties = _ppt_element(shape, "p:nvSpPr")
+    _ppt_element(properties, "p:cNvPr", id=str(shape_id), name=name)
+    _ppt_element(properties, "p:cNvSpPr")
+    _ppt_element(_ppt_element(properties, "p:nvPr"), "p:ph", type=placeholder_type, idx=str(index))
+    shape_properties = _ppt_element(shape, "p:spPr")
+    transform = _ppt_element(shape_properties, "a:xfrm")
+    x, y, cx, cy = box
+    _ppt_element(transform, "a:off", x=str(x), y=str(y))
+    _ppt_element(transform, "a:ext", cx=str(cx), cy=str(cy))
+    body = _ppt_element(shape, "p:txBody")
+    _ppt_element(body, "a:bodyPr")
+    _ppt_element(body, "a:lstStyle")
+    for paragraph in paragraphs or []:
+        _ppt_paragraph(body, **paragraph)
+
+
+def _ppt_notes_master() -> ET.Element:
+    return _ppt_template(_PPT_NOTES_MASTER_Z64)
+
+
+def _ppt_notes(text: str) -> ET.Element:
+    root = _ppt_template(_PPT_NOTES_SLIDE_Z64)
+    root.set("xmlns:a", _PPT_A)
+    body = next((
+        shape.find("{*}txBody")
+        for shape in root.findall(".//{http://schemas.openxmlformats.org/presentationml/2006/main}sp")
+        if (placeholder := shape.find(".//{http://schemas.openxmlformats.org/presentationml/2006/main}ph")) is not None
+        and placeholder.get("type") == "body"
+    ), None)
+    if body is None:
+        raise ToolError("The notes template has no body placeholder.")
+    for paragraph in list(body.findall("{http://schemas.openxmlformats.org/drawingml/2006/main}p")):
+        body.remove(paragraph)
+    paragraphs = [
+        {"text": line, "size": 1200, "color": "263244", "space_after": 300}
+        for line in text.splitlines() if line
+    ] or [{"text": text, "size": 1200, "color": "263244", "space_after": 300}]
+    for paragraph in paragraphs:
+        _ppt_paragraph(body, **paragraph)
+    return root
+
+
+def _write_presentation(
+    package: zipfile.ZipFile, files: ScopedFiles, title: str, slides: list[dict],
+) -> tuple[int, int]:
+    if not isinstance(slides, list) or len(slides) > 300:
+        raise ToolError("PPTX presentations accept a list of at most 300 slides.")
+    has_notes = any(
+        isinstance(spec, dict) and isinstance(spec.get("notes", ""), str) and bool(spec.get("notes"))
+        for spec in slides
+    )
+    presentation = _ppt_root("p:presentation")
+    _ppt_element(_ppt_element(presentation, "p:sldMasterIdLst"), "p:sldMasterId", id="2147483648", r__id="rId1")
+    if has_notes:
+        _ppt_element(_ppt_element(presentation, "p:notesMasterIdLst"), "p:notesMasterId", r__id="rId2")
+    slide_ids = _ppt_element(presentation, "p:sldIdLst")
+    _ppt_element(presentation, "p:sldSz", cx=str(_PPT_SLIDE_WIDTH), cy=str(_PPT_SLIDE_HEIGHT))
+    _ppt_element(presentation, "p:notesSz", cx="6858000", cy="9144000")
+    _write_xml(package, "ppt/slideMasters/slideMaster1.xml", _ppt_master())
+    _write_xml(package, "ppt/slideLayouts/slideLayout1.xml", _ppt_layout())
+    _write_xml(package, "ppt/theme/theme1.xml", _ppt_theme())
+    _write_relationships(package, "ppt/slideMasters/_rels/slideMaster1.xml.rels", [
+        ("slideLayout", "../slideLayouts/slideLayout1.xml"), ("theme", "../theme/theme1.xml"),
+    ])
+    _write_relationships(package, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", [
+        ("slideMaster", "../slideMasters/slideMaster1.xml"),
+    ])
+    overrides = {
+        "ppt/presentation.xml": "presentationml.presentation.main",
+        "ppt/slideMasters/slideMaster1.xml": "presentationml.slideMaster",
+        "ppt/slideLayouts/slideLayout1.xml": "presentationml.slideLayout",
+        "ppt/theme/theme1.xml": "theme",
+    }
+    presentation_links = [("slideMaster", "slideMasters/slideMaster1.xml")]
+    if has_notes:
+        _write_xml(package, "ppt/notesMasters/notesMaster1.xml", _ppt_notes_master())
+        _write_relationships(package, "ppt/notesMasters/_rels/notesMaster1.xml.rels", [
+            ("theme", "../theme/theme2.xml"),
+        ])
+        _write_xml(package, "ppt/theme/theme2.xml", _ppt_template(_PPT_NOTES_THEME_Z64))
+        overrides["ppt/theme/theme2.xml"] = "theme"
+        overrides["ppt/notesMasters/notesMaster1.xml"] = "presentationml.notesMaster"
+        presentation_links.append(("notesMaster", "notesMasters/notesMaster1.xml"))
+    images: dict[str, str] = {}
+    image_count = 0
+    image_bytes = 0
+    margin = round(0.65 * EMU_PER_INCH)
+    content_bottom = round(6.93 * EMU_PER_INCH)
+    for number, spec in enumerate(slides, 1):
+        if not isinstance(spec, dict):
+            raise ToolError("Each PPTX slide must be an object.")
+        for field in ("title", "subtitle", "text", "notes", "image_path"):
+            if not isinstance(spec.get(field, ""), str):
+                raise ToolError(f"PPTX slide {field} must be a string.")
+        bullets = spec.get("bullets", [])
+        if not isinstance(bullets, list) or any(not isinstance(value, str) for value in bullets):
+            raise ToolError("PPTX bullets must be a list of strings.")
+        table_rows = spec.get("table", [])
+        if not isinstance(table_rows, list) or any(not isinstance(row, list) for row in table_rows):
+            raise ToolError("A PPTX table must be a list of rows, each row represented as a list.")
+        slide_title = spec.get("title", "") or (title if number == 1 else "")
+        subtitle = spec.get("subtitle", "")
+        body_text = spec.get("text", "")
+        notes = spec.get("notes", "")
+        root = _ppt_root("p:sld")
+        common = _ppt_element(root, "p:cSld")
+        background = _ppt_element(_ppt_element(common, "p:bg"), "p:bgPr")
+        _ppt_element(_ppt_element(background, "a:solidFill"), "a:srgbClr", val="F7F9FC")
+        _ppt_element(background, "a:effectLst")
+        tree = _ppt_sp_tree(common)
+        _ppt_element(_ppt_element(root, "p:clrMapOvr"), "a:masterClrMapping")
+        shape_id = 2
+
+        def next_shape_id() -> int:
+            nonlocal shape_id
+            value = shape_id
+            shape_id += 1
+            return value
+
+        content_top = round(0.55 * EMU_PER_INCH)
+        if slide_title:
+            _ppt_text_box(tree, next_shape_id(), "Title", (
+                margin, round(0.42 * EMU_PER_INCH), _PPT_SLIDE_WIDTH - 2 * margin, round(0.75 * EMU_PER_INCH),
+            ), [{"text": slide_title, "size": 3000, "bold": True, "color": "183857", "space_after": 0}])
+            content_top = round(1.72 * EMU_PER_INCH)
+        if subtitle:
+            _ppt_text_box(tree, next_shape_id(), "Subtitle", (
+                margin, round(1.18 * EMU_PER_INCH), _PPT_SLIDE_WIDTH - 2 * margin, round(0.38 * EMU_PER_INCH),
+            ), [{"text": subtitle, "size": 1500, "color": "49657D", "space_after": 0}])
+            content_top = max(content_top, round(1.72 * EMU_PER_INCH))
+        content_height = max(1, content_bottom - content_top)
+        body_paragraphs = [
+            {"text": line, "size": 1800, "color": "263244", "space_after": 600}
+            for line in body_text.splitlines() if line
+        ]
+        body_paragraphs.extend(
+            {"text": "• " + value, "size": 1700, "color": "263244", "space_after": 500}
+            for value in bullets
+        )
+        slide_links = [("slideLayout", "../slideLayouts/slideLayout1.xml")]
+        image_box = None
+        image_relation = None
+        image_path = spec.get("image_path", "")
+        if image_path:
+            source = files.file_path(image_path)
+            with source.open("rb") as stream:
+                data = stream.read(16 * 1024 * 1024 + 1)
+            image_bytes += len(data)
+            if len(data) > 16 * 1024 * 1024 or image_bytes > 64 * 1024 * 1024:
+                raise ToolError("Embedded images may use up to 16 MiB each and 64 MiB per presentation.")
+            fmt, width, height = image_dimensions(data)
+            if fmt not in ("png", "jpeg") or width < 1 or height < 1 or width * height > 100_000_000:
+                raise ToolError("Embed a valid PNG or JPEG image of at most 100 megapixels.")
+            image_count += 1
+            extension = "png" if fmt == "png" else "jpg"
+            images[extension] = "image/" + fmt
+            package.writestr(f"ppt/media/image{image_count}.{extension}", data)
+            image_relation = f"rId{len(slide_links) + 1}"
+            slide_links.append(("image", f"../media/image{image_count}.{extension}"))
+            image_box = (round(7.68 * EMU_PER_INCH), content_top, round(5.0 * EMU_PER_INCH), content_height)
+
+        left_width = _PPT_SLIDE_WIDTH - 2 * margin
+        if image_box is not None:
+            left_width = round(6.55 * EMU_PER_INCH)
+        body_box = table_box = None
+        if table_rows and body_paragraphs:
+            gap = round(0.18 * EMU_PER_INCH)
+            table_height = min(round(3.1 * EMU_PER_INCH), content_height * 3 // 5)
+            body_height = max(1, content_height - table_height - gap)
+            body_box = (margin, content_top, left_width, body_height)
+            table_box = (margin, content_top + body_height + gap, left_width, table_height)
+        elif body_paragraphs:
+            body_box = (margin, content_top, left_width, content_height)
+        elif table_rows:
+            table_box = (margin, content_top, left_width, content_height)
+        if body_box is not None:
+            _ppt_text_box(tree, next_shape_id(), "Body", body_box, body_paragraphs)
+        if table_box is not None:
+            _ppt_table(tree, next_shape_id(), table_box, table_rows)
+        if image_box is not None and image_relation is not None:
+            x, y, cx, cy = image_box
+            scale = min(cx / width, cy / height)
+            fitted = (x + round((cx - width * scale) / 2), y + round((cy - height * scale) / 2),
+                      max(1, round(width * scale)), max(1, round(height * scale)))
+            _ppt_picture(tree, next_shape_id(), image_relation, fitted)
+        member = f"ppt/slides/slide{number}.xml"
+        _write_xml(package, member, root)
+        overrides[member] = "presentationml.slide"
+        if notes:
+            notes_member = f"ppt/notesSlides/notesSlide{number}.xml"
+            _write_xml(package, notes_member, _ppt_notes(notes))
+            overrides[notes_member] = "presentationml.notesSlide"
+            slide_links.append(("notesSlide", f"../notesSlides/notesSlide{number}.xml"))
+            _write_relationships(package, f"ppt/notesSlides/_rels/notesSlide{number}.xml.rels", [
+                ("notesMaster", "../notesMasters/notesMaster1.xml"), ("slide", f"../slides/slide{number}.xml"),
+            ])
+        _write_relationships(package, f"ppt/slides/_rels/slide{number}.xml.rels", slide_links)
+        presentation_links.append(("slide", f"slides/slide{number}.xml"))
+        _ppt_element(slide_ids, "p:sldId", id=str(255 + number), r__id=f"rId{len(presentation_links)}")
+    _write_xml(package, "ppt/presentation.xml", presentation)
+    _write_relationships(package, "ppt/_rels/presentation.xml.rels", presentation_links)
+    _write_relationships(package, "_rels/.rels", [("officeDocument", "ppt/presentation.xml")])
+    _write_content_types(package, overrides, images)
+    return image_count, len(slides)
+
+
 def write_document(
     files: ScopedFiles, path: str, title: str = "", blocks: list[dict] | None = None,
-    sheets: list[dict] | None = None, overwrite: bool = False,
+    sheets: list[dict] | None = None, slides: list[dict] | None = None, overwrite: bool = False,
 ) -> dict:
+    # Older in-repo callers pass overwrite as the sixth positional argument.
+    if isinstance(slides, bool) and overwrite is False:
+        overwrite, slides = slides, None
     suffix = Path(path).suffix.casefold()
-    if suffix not in (".docx", ".xlsx"):
-        raise ToolError("Choose a .docx or .xlsx destination.")
+    if suffix not in (".docx", ".xlsx", ".pptx"):
+        raise ToolError("Choose a .docx, .xlsx, or .pptx destination.")
+    if suffix == ".pptx":
+        if blocks is not None or sheets is not None:
+            raise ToolError("Use slides for .pptx; blocks and sheets are not supported.")
+        slide_specs = slides if slides is not None else ([{"title": title}] if title else [])
+        with files.staged_file(path, overwrite=overwrite) as (destination, output):
+            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as package:
+                image_count, slide_count = _write_presentation(package, files, title, slide_specs)
+            result = {
+                "path": files.display_path(destination), "format": "pptx", "bytes_written": output.tell(),
+                "slide_count": slide_count, "images": image_count,
+            }
+        return result
+    if slides is not None:
+        raise ToolError("Use slides only for .pptx destinations.")
     if (suffix == ".xlsx" and blocks) or (suffix == ".docx" and sheets):
         raise ToolError("Use blocks for .docx and sheets for .xlsx.")
     with files.staged_file(path, overwrite=overwrite) as (destination, output):

@@ -22,6 +22,7 @@ from fastmcp.server.middleware import Middleware
 
 import power_windows
 from drive_files import ScopedFiles
+from power_checkpoints import bind_call_context
 from power_jobs import BackgroundJobManager
 
 
@@ -44,8 +45,12 @@ HISTORY_VERSION = 3
 WRITE_TOOLS = {
     "edit_text", "apply_edits", "write_text", "write_file_chunk", "create_directory", "copy_path",
     "move_path", "recycle_path", "write_clipboard", "manage_archive", "memory_write", "write_document", "http_download",
+    "checkpoint_revert", "apply_change_plan", "office_export", "browser_act", "desktop_act", "science_connector",
 }
-CMD_TOOLS = {"run_command", "run_local_task", "background_job_control", "background_job_status"}
+CMD_TOOLS = {
+    "run_command", "run_local_task", "background_job_control", "background_job_status",
+    "run_checks", "subagent_dispatch", "subagent_status",
+}
 POWER_TOOL_LABELS = {
     "read_document": ("📑", "读取文档"),
     "write_document": ("📝", "生成文档"),
@@ -66,6 +71,22 @@ POWER_TOOL_LABELS = {
     "http_download": ("⬇️", "下载文件"),
     "memory_read": ("📓", "读取备忘"),
     "memory_write": ("📝", "更新备忘"),
+    "checkpoint_inspect": ("⏪", "查看时光机快照"),
+    "checkpoint_revert": ("↩️", "回滚文件快照"),
+    "plan_changes": ("🧪", "预演变更计划"),
+    "apply_change_plan": ("✅", "执行变更计划"),
+    "run_checks": ("🚦", "并发验证检查"),
+    "task_progress": ("📋", "更新任务进度"),
+    "artifact_inspect": ("✨", "预览交付物"),
+    "office_export": ("📄", "导出 Office PDF"),
+    "browser_inspect": ("🌐", "检查网页状态"),
+    "browser_act": ("🖱️", "操控网页元素"),
+    "subagent_dispatch": ("🤖", "派发子智能体"),
+    "subagent_status": ("📡", "查询子智能体"),
+    "code_intel": ("🧠", "代码语义分析"),
+    "desktop_inspect": ("🪟", "扫描桌面窗口"),
+    "desktop_act": ("🎯", "操控桌面控件"),
+    "science_connector": ("🔬", "连接科研软件"),
 }
 
 
@@ -75,26 +96,30 @@ def _short(val: Any, limit: int = 90) -> str:
 
 
 def _primary_path(tool_name: str, values: dict[str, Any], *, workspace: bool = False) -> str:
-    shared = ("left_path", "right_path", "db_path", "target_path", "archive_path", "destination_path")
+    shared = ("left_path", "right_path", "db_path", "target_path", "archive_path", "source_path", "destination_path")
     if workspace:
-        keys = ("cwd", "repo_path", "path", "source", "destination", *shared)
+        keys = ("cwd", "repo_path", "path", "source", "source_path", "destination", "destination_path", *shared)
     else:
-        keys = ("path", "destination_path", "destination", "cwd", "repo_path", *shared[:-1], "source")
+        keys = ("path", "source_path", "destination_path", "destination", "cwd", "repo_path", "source", *shared)
         if tool_name == "manage_archive" and values.get("action") == "create":
             keys = ("archive_path", *keys)
     for key in keys:
         value = values.get(key)
         if isinstance(value, str) and value.strip():
             return value
-    batch_key = {"read_files_batch": "requests", "apply_edits": "files"}.get(tool_name)
+    batch_key = {"read_files_batch": "requests", "apply_edits": "files", "plan_changes": "operations"}.get(tool_name)
     if batch_key is not None:
-        for field in (batch_key, "results"):
+        for field in (batch_key, "results", "files"):
             items = values.get(field)
             if not isinstance(items, list):
                 continue
             for item in items:
                 if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
                     return item["path"]
+    if tool_name == "checkpoint_revert":
+        paths = values.get("paths")
+        if isinstance(paths, list):
+            return next((path for path in paths if isinstance(path, str) and path.strip()), "")
     return ""
 
 
@@ -251,7 +276,60 @@ def _describe_power_call(name: str, args: dict[str, Any]) -> tuple[str, str, str
     if name == "read_document":
         subtitle = f"工作表：{args['sheet']}" if args.get("sheet") else "文档文本与表格"
     elif name == "write_document":
-        subtitle = "工作表、公式与筛选" if str(path).casefold().endswith(".xlsx") else "段落、表格与图片"
+        suffix = str(path).casefold()
+        subtitle = "幻灯片、表格与备注" if suffix.endswith(".pptx") else "工作表、公式与筛选" if suffix.endswith(".xlsx") else "段落、表格与图片"
+    elif name == "checkpoint_inspect":
+        path = args.get("path") or args.get("checkpoint_id") or ""
+        subtitle = "快照列表" if args.get("action", "list") == "list" else f"快照 {args.get('checkpoint_id', '')}"
+    elif name == "checkpoint_revert":
+        paths = args.get("paths") if isinstance(args.get("paths"), list) else []
+        path = paths[0] if paths else args.get("checkpoint_id") or ""
+        subtitle = f"{len(paths) or 1} 个文件 · " + ("预演" if args.get("dry_run") else "强制覆盖" if args.get("force") else "安全撤回")
+    elif name == "plan_changes":
+        operations = args.get("operations") if isinstance(args.get("operations"), list) else []
+        path = next((item.get("path") for item in operations if isinstance(item, dict) and item.get("path")), "")
+        subtitle = f"{len(operations)} 个操作 · {args.get('title') or '未命名计划'}"
+    elif name == "apply_change_plan":
+        path = args.get("plan_id") or ""
+        subtitle = f"校验摘要 {_short(args.get('expected_sha256'), 12)}"
+    elif name == "run_checks":
+        commands = args.get("commands") if isinstance(args.get("commands"), list) else []
+        path = next((item.get("cwd") for item in commands if isinstance(item, dict) and item.get("cwd")), "")
+        subtitle = f"{len(commands)} 项并发检查 · 超时 {args.get('timeout_sec', 60)}s"
+    elif name == "task_progress":
+        path = args.get("focus") or ""
+        steps = args.get("steps") if isinstance(args.get("steps"), list) else []
+        subtitle = f"{len(steps)} 个步骤 · {args.get('conv_id') or '当前对话'}"
+    elif name == "artifact_inspect":
+        path = args.get("path") or args.get("artifact_id") or ""
+        subtitle = args.get("title") or args.get("artifact_id") or "交付物预览"
+    elif name == "office_export":
+        path = f"{args.get('source_path', '')} → {args.get('destination_path', '')}"
+        subtitle = f"{str(args.get('format', 'pdf')).upper()} · {'覆盖' if args.get('overwrite') else '不覆盖'}"
+    elif name == "browser_inspect":
+        path = args.get("url") or args.get("session_id") or "default"
+        subtitle = f"{args.get('action', 'status')} · 会话 {args.get('session_id', 'default')}"
+    elif name == "browser_act":
+        path = args.get("url") or args.get("session_id") or "default"
+        subtitle = f"{args.get('action', '')} · {args.get('ref') or args.get('selector') or args.get('session_id', 'default')}"
+    elif name == "subagent_dispatch":
+        path = args.get("cwd") or ""
+        subtitle = f"{args.get('agent', 'codex')} · {args.get('mode', 'ask')} · {_short(args.get('prompt'), 48)}"
+    elif name == "subagent_status":
+        path = args.get("subagent_id") or ""
+        subtitle = args.get("agent") or "子智能体状态"
+    elif name == "code_intel":
+        path = args.get("path") or args.get("repo_path") or ""
+        subtitle = f"{args.get('action', 'definition')} · {args.get('symbol') or '代码诊断'}"
+    elif name == "desktop_inspect":
+        path = args.get("window_title") or str(args.get("hwnd") or "")
+        subtitle = f"{args.get('action', 'windows')} · 最多 {args.get('max_nodes', 150)} 个控件"
+    elif name == "desktop_act":
+        path = args.get("window_title") or str(args.get("hwnd") or "")
+        subtitle = f"{args.get('action', '')} · {args.get('ref') or args.get('control_name') or '当前控件'}"
+    elif name == "science_connector":
+        path = args.get("path") or args.get("source_path") or ""
+        subtitle = f"{str(args.get('app', '')).upper()} · {args.get('action', 'inspect')}"
     elif name == "view_image":
         subtitle = args.get("archive_member") or "原始图片文件"
         if args.get("crop_box"):
@@ -398,6 +476,127 @@ def _summarize_power_result(name: str, data: dict) -> tuple[str, str]:
     if name == "write_document":
         kind = data.get("format", "").upper()
         return f"已生成 {kind} · {data.get('bytes_written', 0)} 字节", data.get("path") or ""
+    if name == "checkpoint_inspect":
+        snapshots = data.get("snapshots")
+        if isinstance(snapshots, list):
+            return f"时光机 · {len(snapshots)} 个最近快照", "\n".join(
+                f"{item.get('created_at', '')} · {item.get('tool_name', '')} · "
+                f"{item.get('file_count', 0)} 文件 +{item.get('added_lines', 0)}/-{item.get('removed_lines', 0)}"
+                for item in snapshots[:30] if isinstance(item, dict)
+            )
+        checkpoint = data.get("checkpoint") or {}
+        return f"快照 · {checkpoint.get('file_count', len(data.get('files') or []))} 个文件", data.get("diff") or "\n".join(
+            f"{item.get('path')} · +{item.get('added_lines', 0)}/-{item.get('removed_lines', 0)}"
+            for item in data.get("files") or [] if isinstance(item, dict)
+        )
+    if name == "checkpoint_revert":
+        if data.get("dry_run"):
+            return f"撤回预演 · {data.get('file_count', 0)} 个文件", "\n".join(
+                f"{item.get('action', '')} · {item.get('path', '')}" for item in data.get("files") or [] if isinstance(item, dict)
+            )
+        return f"已撤回 {data.get('file_count', 0)} 个文件", "\n".join(
+            str(item.get("path", "")) for item in data.get("files") or [] if isinstance(item, dict)
+        )
+    if name == "plan_changes":
+        files = data.get("files") or []
+        return f"变更预演 · {data.get('file_count', len(files))} 文件 · +{data.get('added_lines', 0)}/-{data.get('removed_lines', 0)}", "\n\n".join(
+            f"=== {item.get('path', '')} ({item.get('op', '')}) ===\n{item.get('diff', '')}"
+            for item in files[:20] if isinstance(item, dict)
+        )
+    if name == "apply_change_plan":
+        results = data.get("results") or []
+        return f"已执行变更计划 · {data.get('file_count', len(results))} 个文件", "\n".join(
+            f"{item.get('path', '')} · {item.get('status', '')}" for item in results if isinstance(item, dict)
+        )
+    if name == "run_checks":
+        results = data.get("results") or []
+        return f"验证检查 · {data.get('passed_count', 0)}/{data.get('total', len(results))} 通过", "\n\n".join(
+            f"{'✓' if item.get('passed') else '✗'} {item.get('name', '')} · {item.get('duration_ms', 0)} ms\n"
+            + "\n".join(part for part in (item.get("stdout"), item.get("stderr")) if part)
+            for item in results if isinstance(item, dict)
+        )
+    if name == "task_progress":
+        steps = data.get("steps") or []
+        labels = {"done": "已完成", "in_progress": "进行中", "pending": "等待", "skipped": "跳过", "failed": "失败"}
+        return f"任务进度 · {data.get('focus') or '未设置焦点'}", "\n".join(
+            f"{labels.get(item.get('status'), item.get('status', ''))} · {item.get('title', '')}"
+            + (f" — {item.get('detail')}" if item.get("detail") else "") for item in steps if isinstance(item, dict)
+        )
+    if name == "artifact_inspect":
+        artifact = data.get("artifact") or data
+        if isinstance(artifact, dict) and artifact.get("artifact_id"):
+            return f"交付物 · {artifact.get('title', '')} · v{artifact.get('version', 1)}", (
+                f"{artifact.get('kind', '')} · {artifact.get('bytes', 0)} 字节\n{artifact.get('path', '')}"
+            )
+        artifacts = data.get("artifacts") or []
+        return f"交付物 · {len(artifacts)} 项", "\n".join(
+            f"{item.get('title', '')} · {item.get('kind', '')} · v{item.get('version', 1)}"
+            for item in artifacts if isinstance(item, dict)
+        )
+    if name == "office_export":
+        return f"已导出 Office PDF · {data.get('bytes_written', 0)} 字节", data.get("destination_path") or data.get("path") or ""
+    if name == "browser_inspect":
+        if isinstance(data.get("sessions"), list):
+            return f"浏览器 · {len(data['sessions'])} 个活动会话", "\n".join(
+                f"{item.get('session_id', '')} · {item.get('status', '')}" for item in data["sessions"] if isinstance(item, dict)
+            )
+        if "bytes" in data and ("title" in data or "url" in data):
+            return f"网页截图 · {data.get('title') or _display_url(data.get('url') or '')} · {data.get('bytes', 0)} 字节", _display_url(data.get("url") or "")
+        return f"网页检查 · {data.get('title') or _display_url(data.get('url') or '')}", "\n".join(
+            part for part in (
+                _display_url(data.get("url") or ""),
+                f"元素 {len(data.get('elements') or [])} · Console 错误 {data.get('console_error_count', 0)} · Network 失败 {data.get('network_error_count', 0)}",
+                *(str(item) for item in (data.get("recent_errors") or [])[-10:]),
+            ) if part
+        )
+    if name == "browser_act":
+        return f"网页操作 · {data.get('action', '')} · {data.get('title') or _display_url(data.get('url') or '')}", "\n".join(
+            part for part in (_display_url(data.get("url") or ""), *(str(item) for item in (data.get("new_errors") or [])[-10:])) if part
+        )
+    if name in ("subagent_dispatch", "subagent_status"):
+        record = data.get("subagent") or data.get("record") or data
+        states = {"running": "运行中", "completed": "已完成", "failed": "失败", "cancelled": "已终止", "stopping": "终止中"}
+        return f"子智能体 · {record.get('agent', '')} · {states.get(record.get('status'), record.get('status', '已返回'))}", "\n".join(
+            part for part in (
+                record.get("subagent_id"), record.get("cwd"), record.get("stdout_tail") or record.get("stdout"),
+                record.get("stderr_tail") or record.get("stderr"), record.get("error"),
+            ) if part
+        )
+    if name == "code_intel":
+        action = data.get("action", "definition")
+        if action == "diagnostics":
+            items = data.get("diagnostics") or []
+            return f"代码诊断 · {len(items)} 条", "\n".join(
+                f"{item.get('severity', '')} {item.get('path', '')}:{item.get('line', '')} · {item.get('message', '')}"
+                for item in items[:50] if isinstance(item, dict)
+            )
+        items = data.get("definitions") or data.get("references") or []
+        return f"代码{action} · {data.get('symbol', '')} · {len(items)} 处", "\n".join(
+            f"{item.get('path', '')}:{item.get('line', '')} · {item.get('text') or item.get('context', '')}"
+            for item in items[:50] if isinstance(item, dict)
+        )
+    if name == "desktop_inspect":
+        windows = data.get("windows")
+        if isinstance(windows, list):
+            return f"桌面窗口 · {len(windows)} 个", "\n".join(
+                f"{item.get('hwnd', '')} · {item.get('title', '')}" for item in windows[:40] if isinstance(item, dict)
+            )
+        nodes = data.get("nodes") or data.get("elements") or []
+        return f"桌面控件 · {len(nodes)} 个", "\n".join(
+            f"{item.get('ref', '')} · {item.get('control_type', item.get('type', ''))} · {item.get('name', item.get('text', ''))}"
+            for item in nodes[:60] if isinstance(item, dict)
+        )
+    if name == "desktop_act":
+        return f"桌面操作 · {data.get('action', '')} · {data.get('window_title') or data.get('title') or '当前窗口'}", "\n".join(
+            str(item) for item in (data.get("message"), data.get("control_name"), data.get("error")) if item
+        )
+    if name == "science_connector":
+        return f"科研连接 · {str(data.get('app', '')).upper()} · {data.get('action', 'inspect')}", "\n".join(
+            part for part in (
+                data.get("run_status"), data.get("path") or data.get("destination_path"),
+                *(str(item.get("file", item)) for item in (data.get("exports") or []) if isinstance(item, dict)),
+            ) if part
+        )
     if name == "memory_read":
         entries = data.get("entries") or []
         return f"读取 {len(entries)} 条备忘", "\n".join(
@@ -509,6 +708,9 @@ class ActivityHub:
         self.hud_token = secrets.token_urlsafe(24) if hud_token is None else hud_token
         self.jobs: BackgroundJobManager | None = None
         self.files: ScopedFiles | None = None
+        self.runtime: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._recent_plans: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._seq = 0
         self._conv_seq = 0
         self._conversations: dict[str, dict[str, Any]] = {}
@@ -541,6 +743,113 @@ class ActivityHub:
 
     def attach_files(self, files: ScopedFiles) -> None:
         self.files = files
+
+    def attach_runtime(self, runtime: Any, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        self.runtime = runtime
+        if loop is not None:
+            self._loop = loop
+        runtime.set_event_sink(self._on_runtime_event)
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def _current_settings(self) -> dict[str, Any]:
+        if self.runtime is not None:
+            return self.runtime.get_settings()
+        return {"tool_profile": "all", "desktop_enabled": True, "science_available": False}
+
+    def _safe_checkpoints(self) -> list[dict[str, Any]]:
+        if self.runtime is None:
+            return []
+        try:
+            result = self.runtime.checkpoints.inspect("list", limit=30)
+        except Exception:
+            return []
+        snapshots = result.get("snapshots", []) if isinstance(result, dict) else []
+        return snapshots if isinstance(snapshots, list) else []
+
+    @staticmethod
+    def _path_key(value: Any) -> str:
+        if not isinstance(value, (str, os.PathLike)):
+            return ""
+        return os.path.normcase(os.path.normpath(os.fspath(value)))
+
+    def _on_runtime_event(self, kind: str, payload: Any) -> None:
+        if kind == "checkpoint" and isinstance(payload, dict):
+            raw_call_id = payload.get("call_id")
+            entry = self._by_id.get(raw_call_id)
+            if entry is None:
+                try:
+                    entry = self._by_id.get(int(raw_call_id))
+                except (TypeError, ValueError):
+                    entry = None
+            if entry is not None:
+                entry["checkpoint_id"] = payload.get("checkpoint_id")
+                self._schedule_save()
+        elif kind == "artifact" and isinstance(payload, dict):
+            artifact_id = payload.get("artifact_id")
+            conv_id = payload.get("conv_id")
+            path_keys = {self._path_key(payload.get(key)) for key in ("abs_path", "path")}
+            path_keys.discard("")
+            if artifact_id and path_keys:
+                for entry in reversed(self._items[-120:]):
+                    if entry.get("status") not in ("running", "done", "error"):
+                        continue
+                    if conv_id and entry.get("conv_id") != conv_id:
+                        continue
+                    if self._path_key(entry.get("target_path")) in path_keys:
+                        entry["artifact_id"] = artifact_id
+                        self._schedule_save()
+                        break
+        elif kind == "plan" and isinstance(payload, dict) and payload.get("plan_id"):
+            plan_id = str(payload["plan_id"])
+            self._recent_plans[plan_id] = payload
+            self._recent_plans.move_to_end(plan_id)
+            while len(self._recent_plans) > 20:
+                self._recent_plans.popitem(last=False)
+
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._broadcast_runtime_event, kind, payload)
+
+    def _broadcast_runtime_event(self, kind: str, payload: Any) -> None:
+        if kind == "settings" or (kind == "desktop" and isinstance(payload, dict) and "enabled" in payload):
+            settings = payload.get("settings") if isinstance(payload, dict) and isinstance(payload.get("settings"), dict) else self._current_settings()
+            self._broadcast({"type": "settings", "settings": settings, "payload": {"settings": settings}})
+        elif kind in ("checkpoint", "checkpoint_reverted"):
+            event = {
+                "type": "checkpoints", "checkpoints": self._safe_checkpoints(),
+                "event": kind, "detail": payload,
+            }
+            if isinstance(payload, dict):
+                if payload.get("call_id") is not None:
+                    event["call_id"] = payload.get("call_id")
+                if payload.get("checkpoint_id") is not None:
+                    event["checkpoint_id"] = payload.get("checkpoint_id")
+            self._broadcast(event)
+        elif kind == "plan":
+            self._broadcast({"type": "plans", "plans": list(reversed(list(self._recent_plans.values()))), "plan": payload})
+        elif kind == "progress":
+            self._broadcast({"type": "progress", "progress": payload})
+        elif kind in ("artifact", "artifact_focus"):
+            self._broadcast({
+                "type": kind, "artifact": payload,
+                "artifacts": self.runtime.artifacts.snapshot() if self.runtime is not None else [],
+            })
+        elif kind in ("browser", "browser_closed"):
+            self._broadcast({
+                "type": "browser", "browser": self.runtime.browser.snapshot_state() if self.runtime is not None else [],
+                "detail": payload,
+            })
+        elif kind == "subagent":
+            self._broadcast({
+                "type": "subagents", "subagents": self.runtime.subagents.snapshot_state() if self.runtime is not None else [],
+                "subagent": payload,
+            })
+
+    def get_call(self, call_id: int) -> dict[str, Any] | None:
+        return self._by_id.get(call_id)
 
     def path_action(self, path: str, action: str) -> str:
         if self.files is None:
@@ -1027,6 +1336,15 @@ class ActivityHub:
             "items": self._items,
             "routing": dict(self._routing),
             "jobs": self.jobs.snapshot() if self.jobs is not None else [],
+            "settings": self._current_settings(),
+            "progress": self.runtime.progress.snapshot() if self.runtime is not None else {
+                "focus": "", "steps": [], "conv_id": None, "updated_at": None,
+            },
+            "checkpoints": self._safe_checkpoints(),
+            "artifacts": self.runtime.artifacts.snapshot() if self.runtime is not None else [],
+            "plans": list(reversed(list(self._recent_plans.values()))),
+            "browser": self.runtime.browser.snapshot_state() if self.runtime is not None else [],
+            "subagents": self.runtime.subagents.snapshot_state() if self.runtime is not None else [],
         }
 
     # --- Conversation Management Operations ---
@@ -1198,8 +1516,15 @@ class ActivityMonitorMiddleware(Middleware):
             is_verify=is_verify,
             session_header=session_hdr,
         )
+        entry = self.hub.get_call(call_id) or {}
         try:
-            result = await call_next(context)
+            with bind_call_context(
+                call_id=call_id,
+                conv_id=entry.get("conv_id"),
+                turn_index=entry.get("turn_index"),
+                tool_name=tool_name,
+            ):
+                result = await call_next(context)
         except asyncio.CancelledError:
             self.hub.finish_call(call_id, error="调用已取消")
             raise
@@ -1363,6 +1688,124 @@ MONITOR_HTML = r"""<!doctype html>
   .job-console pre { max-height: 130px; }
   .path-actions { display: flex; flex-wrap: wrap; gap: 3px; }
   .path-actions button { font-size: 11px; }
+  button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.warning { border-color: var(--run); color: var(--run); background: rgba(245,166,35,.14); font-weight: 600; }
+  select { max-width: 100%; }
+  .top-actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+  .top-actions select { padding: 3px 6px; font-size: 11.5px; }
+
+  .progress-panel {
+    border: 1px solid var(--border); border-radius: 8px; background: var(--card); padding: 7px 9px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .progress-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .progress-focus { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .progress-count { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .progress-track { height: 3px; border-radius: 99px; background: var(--code-bg); overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--accent); border-radius: inherit; transition: width .2s ease-out; }
+  .progress-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 4px; }
+  .progress-step {
+    display: flex; align-items: center; gap: 5px; min-width: 0; padding: 3px 7px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg); font-size: 11px;
+  }
+  .progress-step span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .progress-step.in_progress { border-color: var(--run); color: var(--run); background: rgba(245,166,35,.10); }
+  .progress-step.done { color: var(--ok); }
+  .progress-step.failed { color: var(--err); border-color: var(--err); }
+  .progress-step.skipped { color: var(--muted); opacity: .75; }
+  .progress-step .pulse { margin-right: 0; flex-shrink: 0; }
+
+  .workspace { position: relative; }
+  .inspector {
+    width: 430px; flex-shrink: 0; min-width: 0; border-left: 1px solid var(--border); background: var(--panel);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .workspace.inspector-closed .inspector { display: none; }
+  .inspector-tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .inspector-tab {
+    border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted);
+    justify-content: center; padding: 7px 3px; font-size: 11.5px;
+  }
+  .inspector-tab:hover { background: var(--card); border-color: var(--border); }
+  .inspector-tab.active { color: var(--accent); border-bottom-color: var(--accent); background: var(--accent-soft); font-weight: 650; }
+  .inspector-tab .tab-count { font-size: 10px; opacity: .8; }
+  .inspector-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .inspector-section { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;
+    background: var(--card); border-bottom: 1px solid var(--border); font-weight: 650;
+  }
+  .section-body { padding: 7px; display: flex; flex-direction: column; gap: 6px; }
+  .inspector-empty { color: var(--muted); text-align: center; padding: 28px 12px; line-height: 1.7; }
+  .artifact-toolbar { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+  .artifact-toolbar select { flex: 1; min-width: 150px; }
+  .preview-frame { width: 100%; flex: 1; min-height: 0; border: 1px solid var(--border); background: #fff; }
+  .artifact-preview { display: flex; flex-direction: column; gap: 6px; min-height: 0; flex: 1; }
+  .artifact-preview .section-body { flex: 1; min-height: 0; }
+  .checkpoint-list, .plan-list { display: flex; flex-direction: column; gap: 4px; max-height: 210px; overflow-y: auto; }
+  .checkpoint-item, .plan-item {
+    width: 100%; text-align: left; justify-content: space-between; gap: 8px; padding: 6px 7px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  }
+  .checkpoint-item:hover, .plan-item:hover { border-color: var(--accent); background: var(--card-hover); }
+  .checkpoint-item.selected, .plan-item.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .checkpoint-main, .plan-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .checkpoint-title, .plan-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .checkpoint-meta, .plan-meta { color: var(--muted); font-size: 10.5px; }
+  .diff-stat { white-space: nowrap; font-size: 10.5px; }
+  .diff-stat .added { color: var(--ok); }
+  .diff-stat .removed { color: var(--err); }
+  .diff-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; }
+  .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .segmented button { border: 0; border-radius: 0; background: transparent; color: var(--muted); padding: 3px 7px; }
+  .segmented button + button { border-left: 1px solid var(--border); }
+  .segmented button.active { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
+  .diff-file { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .diff-file-head { padding: 5px 7px; background: var(--card); display: flex; justify-content: space-between; gap: 6px; font-size: 11px; }
+  .diff-file-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, "Cascadia Mono", monospace; }
+  .diff-side-head, .diff-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+  .diff-side-head { background: var(--panel); color: var(--muted); font-size: 10.5px; }
+  .diff-side-head span { padding: 3px 7px; }
+  .diff-side-head span + span { border-left: 1px solid var(--border); }
+  .diff-row { min-height: 20px; }
+  .diff-cell {
+    display: flex; min-width: 0; border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+    font: 11px/1.45 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; word-break: break-word;
+  }
+  .diff-cell + .diff-cell { border-left: 1px solid var(--border); }
+  .diff-cell.removed, .diff-cell.modified-left { background: rgba(255,92,108,.12); }
+  .diff-cell.added, .diff-cell.modified-right { background: rgba(46,204,113,.12); }
+  .diff-line-no { flex: 0 0 34px; padding: 1px 5px; color: var(--muted); text-align: right; user-select: none; border-right: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
+  .diff-code { padding: 1px 5px; min-width: 0; }
+  .unified-diff { max-height: 520px; font-size: 11px; }
+  .revert-confirm {
+    border: 1px solid var(--err); background: rgba(255,92,108,.10); border-radius: 7px; padding: 7px;
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .revert-confirm span { flex: 1; min-width: 140px; }
+  .revert-confirm label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+  .browser-card, .subagent-card { border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 7px; display: flex; flex-direction: column; gap: 5px; }
+  .card-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .card-title { flex: 1; min-width: 100px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-meta { color: var(--muted); font-size: 10.8px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .card-url { color: var(--accent); font-size: 11px; word-break: break-all; }
+  .error-list { margin: 0; padding-left: 16px; color: var(--err); font-size: 11px; max-height: 120px; overflow: auto; }
+  .subagent-output { max-height: 210px; min-height: 70px; font-size: 10.8px; }
+  .toast.success { background: var(--ok); }
+  .toast.error { background: var(--err); }
+
+  @media (max-width: 1079px) {
+    .inspector {
+      position: absolute; top: 0; right: 0; bottom: 0; width: min(430px, 100vw); z-index: 30;
+      box-shadow: -12px 0 32px rgba(0,0,0,.32);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
+  }
 
   /* Turn Group Card */
   .turn-card {
@@ -1421,6 +1864,19 @@ const store = {
   conversations: [],
   items: [],
   jobs: [],
+  settings: { tool_profile: 'all', desktop_enabled: true, science_available: false },
+  progress: { focus: '', steps: [], conv_id: null, updated_at: null },
+  checkpoints: [],
+  artifacts: [],
+  plans: [],
+  browser: [],
+  subagents: [],
+  inspectorOpen: window.innerWidth >= 1080,
+  inspectorTab: 'artifacts',
+  selectedArtifactId: null,
+  selectedCheckpointId: null,
+  checkpointDetail: null,
+  diffMode: 'side',
   selectedConvId: '__auto_follow__',
   filter: 'all',
   notifications: false,
@@ -1446,6 +1902,93 @@ async function apiPost(path, body = {}) {
     body: JSON.stringify(body),
   });
   return r.json();
+}
+
+function safeUrl(value) {
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '无效网址';
+  }
+}
+
+function pathKey(value) {
+  return String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function artifactForStep(step) {
+  if (step.artifact_id) {
+    const direct = store.artifacts.find(item => item.artifact_id === step.artifact_id);
+    if (direct) return direct;
+  }
+  const key = pathKey(step.target_path);
+  return key ? store.artifacts.find(item => pathKey(item.abs_path) === key || pathKey(item.path) === key) : null;
+}
+
+function checkpointForStep(step) {
+  if (step.checkpoint_id) {
+    const direct = store.checkpoints.find(item => item.checkpoint_id === step.checkpoint_id);
+    if (direct) return direct;
+  }
+  const byCall = store.checkpoints.find(item => String(item.call_id) === String(step.id));
+  if (byCall) return byCall;
+  return store.checkpoints.find(item => item.conv_id === step.conv_id
+    && Number(item.turn_index) === Number(step.turn_index)
+    && item.tool_name === step.tool
+    && (step.category === 'write' || step.category === 'cmd')) || null;
+}
+
+function upsertArtifact(artifact) {
+  if (!artifact?.artifact_id) return;
+  const index = store.artifacts.findIndex(item => item.artifact_id === artifact.artifact_id);
+  if (index < 0) store.artifacts.push(artifact);
+  else store.artifacts[index] = { ...store.artifacts[index], ...artifact };
+}
+
+function applyRuntimeEvent(msg) {
+  if (msg.type === 'settings') {
+    store.settings = msg.settings || msg.payload?.settings || store.settings;
+  } else if (msg.type === 'progress') {
+    store.progress = msg.progress || store.progress;
+  } else if (msg.type === 'checkpoints') {
+    store.checkpoints = msg.checkpoints || [];
+    if (msg.call_id != null) {
+      const item = store.items.find(entry => String(entry.id) === String(msg.call_id));
+      if (item && msg.checkpoint_id) item.checkpoint_id = msg.checkpoint_id;
+    }
+  } else if (msg.type === 'plans') {
+    store.plans = msg.plans || [];
+  } else if (msg.type === 'artifact' || msg.type === 'artifact_focus') {
+    const first = store.artifacts.length === 0;
+    if (msg.artifacts) store.artifacts = msg.artifacts;
+    upsertArtifact(msg.artifact);
+    if (msg.type === 'artifact_focus' || first || !store.selectedArtifactId) {
+      const artifact = msg.artifact || store.artifacts[0];
+      if (artifact?.artifact_id) {
+        store.selectedArtifactId = artifact.artifact_id;
+        store.inspectorOpen = true;
+        store.inspectorTab = 'artifacts';
+      }
+    }
+  } else if (msg.type === 'browser') {
+    store.browser = msg.browser || [];
+  } else if (msg.type === 'subagents') {
+    store.subagents = msg.subagents || [];
+    if (msg.subagent?.subagent_id) {
+      const index = store.subagents.findIndex(item => item.subagent_id === msg.subagent.subagent_id);
+      if (index < 0) store.subagents.push(msg.subagent);
+      else store.subagents[index] = { ...store.subagents[index], ...msg.subagent };
+    }
+  }
+}
+
+async function refreshState() {
+  const response = await fetch('/api/state');
+  if (!response.ok) throw new Error('state refresh failed');
+  applyState(await response.json());
+  renderAllViews();
 }
 
 function selectConversation(id) {
@@ -1577,6 +2120,11 @@ class HudView {
     this.collapsedTurns = new Set();
     this.openSteps = new Set();
     this.jobCards = new Map();
+    this.progressCollapsed = false;
+    this.preparingArtifacts = new Set();
+    this.artifactPreviewAttempts = new Set();
+    this.revertConfirm = null;
+    this.inspectorSignature = '';
     this.mountShell();
     this.doc.defaultView.addEventListener('focus', clearNotifications);
   }
@@ -1596,13 +2144,13 @@ class HudView {
     return visibleConvs[0]?.id || '__all__';
   }
 
-  toast(msg) {
+  toast(msg, type = '') {
     const el = this.doc.getElementById('hudToast');
     if (!el) return;
     el.textContent = msg;
-    el.classList.add('show');
+    el.className = 'toast show' + (type ? ' ' + type : '');
     clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+    this._toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
   }
 
   mountShell() {
@@ -1615,9 +2163,17 @@ class HudView {
               <span id="connDot" class="dot"></span>
               <span>Gemini MCP 实时工作台</span>
             </div>
-            <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+            <div class="top-actions">
               <button data-act="new-conv" title="切分一个新对话（在 Gemini 新开聊天时点一下）">➕ 新对话</button>
               <button id="lockModeBtn" data-act="toggle-lock" title="把后续所有 Gemini 工具调用固定归入当前选中对话">🎯 自动分流</button>
+              <select id="profileSelect" data-act="set-profile" title="动态切换暴露给 Gemini 的工具集，节省上下文" aria-label="工具场景档位">
+                <option value="all">🧰 全能模式</option>
+                <option value="coding">💻 极速编程</option>
+                <option value="office_research">🔬 科研办公</option>
+                <option value="automation">🤖 网页/桌面自动化</option>
+              </select>
+              <button id="desktopToggleBtn" data-act="toggle-desktop" title="暂停或恢复桌面无障碍操控">🛡️ UIA开启</button>
+              ${this.isPip ? '' : '<button id="inspectorToggleBtn" data-act="toggle-inspector" aria-pressed="false" title="展开或收起右侧审查栏">📐 审查栏</button>'}
               <button id="toggleVerifyBtn" class="ghost" data-act="toggle-verify" title="显示或隐藏系统连接自检记录" style="display:none">🧪</button>
               <button id="notifyBtn" class="ghost" data-act="toggle-notify" aria-pressed="false" title="任务和多步骤操作完成提醒">🔔</button>
               ${this.isPip ? '' : '<button data-act="open-pip" class="primary" title="弹出置顶悬浮小窗（支持完整按对话分类操作）">📌 置顶悬浮窗</button>'}
@@ -1627,6 +2183,7 @@ class HudView {
             <div id="focusText" class="focus-main">空闲待命 · 等待 Gemini Desktop 调用工具…</div>
             <div id="focusTimer" style="font-size:11.5px;color:var(--muted);white-space:nowrap;"></div>
           </div>
+          <div id="progressPanel"></div>
           <div id="convStrip" class="conv-strip-wrap"></div>
         </div>
 
@@ -1649,6 +2206,16 @@ class HudView {
               <div id="feedPane" class="activity-feed"></div>
             </div>
           </section>
+          ${this.isPip ? '' : `
+          <aside id="inspectorPanel" class="inspector" aria-label="审查面板">
+            <div class="inspector-tabs" role="tablist">
+              <button class="inspector-tab" data-act="inspector-tab" data-tab="artifacts" role="tab">✨ 预览 <span class="tab-count" id="artifactTabCount">0</span></button>
+              <button class="inspector-tab" data-act="inspector-tab" data-tab="checkpoints" role="tab">🔀 变更 <span class="tab-count" id="checkpointTabCount">0</span></button>
+              <button class="inspector-tab" data-act="inspector-tab" data-tab="browser" role="tab">🌐 浏览器 <span class="tab-count" id="browserTabCount">0</span></button>
+              <button class="inspector-tab" data-act="inspector-tab" data-tab="subagents" role="tab">🤖 子智能体 <span class="tab-count" id="subagentTabCount">0</span></button>
+            </div>
+            <div id="inspectorBody" class="inspector-body"></div>
+          </aside>`}
         </div>
       </div>
       <div id="hudToast" class="toast"></div>
@@ -1675,7 +2242,25 @@ class HudView {
         this.render();
       }
     });
-    root.addEventListener('change', ev => {
+    root.addEventListener('change', async ev => {
+      const profile = ev.target.closest('select[data-act="set-profile"]');
+      if (profile) {
+        try {
+          const res = await apiPost('/api/settings', { tool_profile: profile.value });
+          if (res.ok) store.settings = res.settings || store.settings;
+          this.toast(res.ok ? '场景档位已切换；可在 Gemini 点击 Sync schema 或下次列表刷新生效' : (res.error || '切换失败'), res.ok ? 'success' : 'error');
+        } catch {
+          this.toast('场景档位切换失败', 'error');
+        }
+        return;
+      }
+      const artifact = ev.target.closest('select[data-act="select-artifact"]');
+      if (artifact) {
+        store.selectedArtifactId = artifact.value || null;
+        this.renderInspector();
+        this.prepareSelectedArtifact();
+        return;
+      }
       const sel = ev.target.closest('select[data-act="move-turn"]');
       if (sel && sel.value) {
         const cid = sel.dataset.cid;
@@ -1716,10 +2301,120 @@ class HudView {
     }
 
     const act = btn.dataset.act;
+    if (stepEl && btn) ev.preventDefault();
     if (act === 'open-pip') {
       openPipWindow();
     } else if (act === 'toggle-notify') {
       toggleNotifications();
+    } else if (act === 'toggle-desktop') {
+      try {
+        const enabled = !store.settings.desktop_enabled;
+        const res = await apiPost('/api/settings', { desktop_enabled: enabled });
+        if (res.ok) store.settings = res.settings || store.settings;
+        this.toast(res.ok ? (enabled ? '已恢复桌面无障碍操控' : '已暂停桌面无障碍操控') : (res.error || '切换失败'), res.ok ? 'success' : 'error');
+        renderAllViews();
+      } catch {
+        this.toast('UIA 状态切换失败', 'error');
+      }
+    } else if (act === 'toggle-inspector') {
+      store.inspectorOpen = !store.inspectorOpen;
+      renderAllViews();
+    } else if (act === 'inspector-tab') {
+      store.inspectorTab = btn.dataset.tab || 'artifacts';
+      store.inspectorOpen = true;
+      renderAllViews();
+    } else if (act === 'toggle-progress') {
+      this.progressCollapsed = !this.progressCollapsed;
+      this.renderProgressPanel();
+    } else if (act === 'refresh-artifact') {
+      await this.prepareSelectedArtifact(true);
+    } else if (act === 'artifact-path') {
+      try {
+        const res = await apiPost('/api/path/action', { path: btn.dataset.path, action: btn.dataset.action });
+        this.toast(res.ok ? (btn.dataset.action === 'reveal' ? '已定位交付物' : '已用系统应用打开') : (res.error || '路径操作失败'), res.ok ? 'success' : 'error');
+      } catch {
+        this.toast('交付物路径操作失败', 'error');
+      }
+    } else if (act === 'show-checkpoint') {
+      await this.loadCheckpoint(btn.dataset.cid);
+    } else if (act === 'diff-mode') {
+      store.diffMode = btn.dataset.mode === 'unified' ? 'unified' : 'side';
+      this.renderInspector();
+    } else if (act === 'ask-revert') {
+      this.revertConfirm = { checkpoint_id: btn.dataset.cid, path: btn.dataset.path || '' };
+      this.renderInspector();
+    } else if (act === 'cancel-revert') {
+      this.revertConfirm = null;
+      this.renderInspector();
+    } else if (act === 'confirm-revert') {
+      btn.disabled = true;
+      try {
+        const force = !!this.doc.getElementById('revertForce')?.checked;
+        const res = await apiPost('/api/checkpoints/revert', {
+          checkpoint_id: btn.dataset.cid,
+          paths: btn.dataset.path ? [btn.dataset.path] : undefined,
+          force,
+        });
+        if (res.ok) {
+          this.revertConfirm = null;
+          this.toast(force ? '已强制撤回快照' : '已安全撤回快照', 'success');
+          await refreshState();
+          await this.loadCheckpoint(btn.dataset.cid);
+        } else {
+          this.toast(res.error || '撤回失败', 'error');
+        }
+      } catch {
+        this.toast('撤回失败', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    } else if (act === 'close-browser') {
+      try {
+        const res = await apiPost('/api/browser/close', { session_id: btn.dataset.session });
+        if (res.ok) {
+          store.browser = store.browser.filter(item => item.session_id !== btn.dataset.session);
+          this.toast('浏览器会话已关闭', 'success');
+          renderAllViews();
+        } else {
+          this.toast(res.error || '关闭会话失败', 'error');
+        }
+      } catch {
+        this.toast('关闭浏览器会话失败', 'error');
+      }
+    } else if (act === 'cancel-subagent') {
+      try {
+        const res = await apiPost('/api/subagents/cancel', { subagent_id: btn.dataset.agent });
+        if (res.ok) {
+          const index = store.subagents.findIndex(item => item.subagent_id === btn.dataset.agent);
+          if (index >= 0) store.subagents[index] = { ...store.subagents[index], ...res.subagent };
+          this.toast('已请求终止子智能体', 'success');
+          renderAllViews();
+        } else {
+          this.toast(res.error || '终止失败', 'error');
+        }
+      } catch {
+        this.toast('终止子智能体失败', 'error');
+      }
+    } else if (act === 'step-diff') {
+      store.inspectorOpen = true;
+      store.inspectorTab = 'checkpoints';
+      store.diffMode = 'side';
+      renderAllViews();
+      await this.loadCheckpoint(btn.dataset.cid);
+    } else if (act === 'step-revert') {
+      store.inspectorOpen = true;
+      store.inspectorTab = 'checkpoints';
+      store.diffMode = 'side';
+      renderAllViews();
+      await this.loadCheckpoint(btn.dataset.cid);
+      this.revertConfirm = { checkpoint_id: btn.dataset.cid, path: btn.dataset.path || '' };
+      this.renderInspector();
+    } else if (act === 'step-preview') {
+      store.inspectorOpen = true;
+      store.inspectorTab = 'artifacts';
+      store.selectedArtifactId = btn.dataset.artifact || null;
+      renderAllViews();
+      this.prepareSelectedArtifact();
     } else if (act === 'path-action') {
       ev.preventDefault();
       try {
@@ -1868,13 +2563,31 @@ class HudView {
     notify.setAttribute('aria-pressed', String(store.notifications));
     notify.title = store.notifications ? '关闭声音与标题提醒' : '开启声音与标题提醒';
     notify.style.opacity = store.notifications ? '1' : '0.55';
+    const profile = this.doc.getElementById('profileSelect');
+    if (profile) profile.value = store.settings.tool_profile || 'all';
+    const desktop = this.doc.getElementById('desktopToggleBtn');
+    if (desktop) {
+      const enabled = store.settings.desktop_enabled !== false;
+      desktop.textContent = enabled ? '🛡️ UIA开启' : '⏸️ UIA已暂停';
+      desktop.classList.toggle('warning', !enabled);
+      desktop.setAttribute('aria-pressed', String(enabled));
+    }
+    const inspectorToggle = this.doc.getElementById('inspectorToggleBtn');
+    if (inspectorToggle) {
+      inspectorToggle.classList.toggle('active-lock', store.inspectorOpen);
+      inspectorToggle.setAttribute('aria-pressed', String(store.inspectorOpen));
+    }
+    const workspace = this.doc.querySelector('.workspace');
+    if (workspace) workspace.classList.toggle('inspector-closed', !store.inspectorOpen);
 
     this.renderFocusBanner();
+    this.renderProgressPanel();
     this.renderConvStrip(visibleConvs, curId);
     this.renderSidebar(visibleConvs, curId);
     this.renderConvToolbar(visibleConvs, curId);
     this.renderFeedOnly(visibleConvs, curId);
     this.renderJobs();
+    this.renderInspector();
   }
 
   renderJobs() {
@@ -1968,6 +2681,274 @@ class HudView {
         timerEl.textContent = '';
       }
     }
+  }
+
+  renderProgressPanel() {
+    const panel = this.doc.getElementById('progressPanel');
+    if (!panel) return;
+    const progress = store.progress || {};
+    const steps = Array.isArray(progress.steps) ? progress.steps : [];
+    if (!progress.focus && steps.length === 0) {
+      panel.innerHTML = '';
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    const done = steps.filter(step => step.status === 'done').length;
+    const resolved = steps.filter(step => step.status === 'done' || step.status === 'skipped').length;
+    const percent = steps.length ? Math.round(resolved / steps.length * 100) : 0;
+    const icons = { done: '✅', in_progress: '🔄', pending: '⏳', skipped: '⏭️', failed: '❌' };
+    const stepHtml = steps.map(step => `
+      <div class="progress-step ${esc(step.status)}" title="${esc(step.detail || step.title)}">
+        ${step.status === 'in_progress' ? '<span class="pulse"></span>' : ''}
+        <span>${icons[step.status] || '•'} ${esc(step.title)}</span>
+      </div>`).join('');
+    panel.innerHTML = `
+      <div class="progress-panel">
+        <div class="progress-head">
+          <span class="progress-focus" title="${esc(progress.focus || '当前任务')}">${esc(progress.focus || '当前任务')}</span>
+          <span class="progress-count">${done}/${steps.length} 已完成</span>
+          <button class="ghost" data-act="toggle-progress" title="${this.progressCollapsed ? '展开任务步骤' : '收起任务步骤'}">${this.progressCollapsed ? '▸ 展开' : '✕ 收起'}</button>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+          <div class="progress-fill" style="width:${percent}%"></div>
+        </div>
+        ${this.progressCollapsed ? '' : `<div class="progress-steps">${stepHtml}</div>`}
+      </div>`;
+  }
+
+  renderInspector() {
+    if (this.isPip) return;
+    const panel = this.doc.getElementById('inspectorPanel');
+    const body = this.doc.getElementById('inspectorBody');
+    if (!panel || !body) return;
+    const counts = {
+      artifacts: store.artifacts.length,
+      checkpoints: store.checkpoints.length,
+      browser: store.browser.length,
+      subagents: store.subagents.filter(item => item.status === 'running').length,
+    };
+    for (const button of panel.querySelectorAll('[data-act="inspector-tab"]')) {
+      const tab = button.dataset.tab;
+      button.classList.toggle('active', store.inspectorTab === tab);
+      button.setAttribute('aria-selected', String(store.inspectorTab === tab));
+    }
+    this.doc.getElementById('artifactTabCount').textContent = counts.artifacts;
+    this.doc.getElementById('checkpointTabCount').textContent = counts.checkpoints;
+    this.doc.getElementById('browserTabCount').textContent = counts.browser;
+    this.doc.getElementById('subagentTabCount').textContent = counts.subagents;
+    const selectedArtifact = store.artifacts.find(item => item.artifact_id === store.selectedArtifactId) || store.artifacts[0];
+    const signature = JSON.stringify([
+      store.inspectorTab, store.inspectorOpen, store.diffMode, this.revertConfirm,
+      selectedArtifact && [selectedArtifact.artifact_id, selectedArtifact.version, selectedArtifact.render_mode, selectedArtifact.preview_url],
+      store.artifacts.map(item => [item.artifact_id, item.title, item.version]),
+      store.inspectorTab === 'checkpoints' && [store.checkpoints, store.plans, store.checkpointDetail],
+      store.inspectorTab === 'browser' && store.browser,
+      store.inspectorTab === 'subagents' && store.subagents,
+    ]);
+    if (signature === this.inspectorSignature) return;
+    this.inspectorSignature = signature;
+    if (store.inspectorTab === 'artifacts') body.innerHTML = this.renderArtifactsInspector();
+    else if (store.inspectorTab === 'checkpoints') body.innerHTML = this.renderCheckpointsInspector();
+    else if (store.inspectorTab === 'browser') body.innerHTML = this.renderBrowserInspector();
+    else body.innerHTML = this.renderSubagentsInspector();
+    if (store.inspectorTab === 'artifacts') queueMicrotask(() => this.prepareSelectedArtifact());
+    if (store.inspectorTab === 'subagents') {
+      queueMicrotask(() => {
+        for (const output of body.querySelectorAll('.subagent-output')) output.scrollTop = output.scrollHeight;
+      });
+    }
+  }
+
+  renderArtifactsInspector() {
+    if (!store.artifacts.length) return '<div class="inspector-empty">Gemini 生成文档、图片、PDF 或网页后，交付物会在这里实时出现。</div>';
+    const selected = store.artifacts.find(item => item.artifact_id === store.selectedArtifactId) || store.artifacts[0];
+    store.selectedArtifactId = selected.artifact_id;
+    const path = selected.abs_path || selected.path || '';
+    return `
+      <div class="inspector-section artifact-preview">
+        <div class="section-head"><span>✨ ${esc(selected.title || '交付物预览')}</span><span class="badge">${esc(selected.kind)} · v${esc(selected.version)}</span></div>
+        <div class="section-body">
+          <div class="artifact-toolbar">
+            <select data-act="select-artifact" aria-label="选择交付物">
+              ${store.artifacts.map(item => `<option value="${esc(item.artifact_id)}" ${item.artifact_id === selected.artifact_id ? 'selected' : ''}>${esc(item.title || item.path)} · ${esc(item.kind)} · v${esc(item.version)}</option>`).join('')}
+            </select>
+            <button data-act="refresh-artifact" title="刷新或生成高保真预览">🔄 刷新预览</button>
+            <button data-act="artifact-path" data-action="reveal" data-path="${esc(path)}" title="在资源管理器中定位">📂 定位</button>
+            <button data-act="artifact-path" data-action="open" data-path="${esc(path)}" title="用系统默认应用打开">📄 系统打开</button>
+          </div>
+          <div class="card-meta"><span>${esc(selected.bytes || 0)} 字节</span><span>${esc(selected.render_mode || 'raw')}</span><span>${esc(selected.updated_at || '')}</span></div>
+          ${selected.preview_url ? `<iframe class="preview-frame" src="${esc(selected.preview_url)}" title="${esc(selected.title || '交付物预览')}" referrerpolicy="no-referrer"></iframe>` : '<div class="inspector-empty">此交付物暂不支持内嵌预览。</div>'}
+        </div>
+      </div>`;
+  }
+
+  async prepareSelectedArtifact(force = false) {
+    const selected = store.artifacts.find(item => item.artifact_id === store.selectedArtifactId) || store.artifacts[0];
+    if (!selected) return;
+    if (!force && !(selected.kind === 'office' && selected.render_mode === 'pending')) return;
+    const key = `${selected.artifact_id}:${selected.version}`;
+    if (!force && this.artifactPreviewAttempts.has(key)) return;
+    if (this.preparingArtifacts.has(key)) return;
+    if (!force) this.artifactPreviewAttempts.add(key);
+    this.preparingArtifacts.add(key);
+    try {
+      const res = await apiPost('/api/artifacts/preview', { artifact_id: selected.artifact_id });
+      if (res.ok && res.artifact) {
+        upsertArtifact(res.artifact);
+        store.selectedArtifactId = res.artifact.artifact_id;
+        this.inspectorSignature = '';
+        this.renderInspector();
+        if (force) this.toast('预览已刷新', 'success');
+      } else if (force) {
+        this.toast(res.error || '预览生成失败', 'error');
+      }
+    } catch {
+      if (force) this.toast('预览生成失败', 'error');
+    } finally {
+      this.preparingArtifacts.delete(key);
+    }
+  }
+
+  renderCheckpointsInspector() {
+    const detail = store.checkpointDetail;
+    const checkpoint = detail?.checkpoint;
+    const snapshots = store.checkpoints || [];
+    const plans = store.plans || [];
+    const snapshotHtml = snapshots.length ? snapshots.map(item => `
+      <button class="checkpoint-item ${checkpoint?.checkpoint_id === item.checkpoint_id ? 'selected' : ''}" data-act="show-checkpoint" data-cid="${esc(item.checkpoint_id)}">
+        <span class="checkpoint-main">
+          <span class="checkpoint-title">${esc(item.tool_name || '文件变更')} · ${esc(item.file_count || 0)} 个文件</span>
+          <span class="checkpoint-meta">${esc(item.created_at || '')} · ${esc(item.conv_id || '')}</span>
+        </span>
+        <span class="diff-stat"><span class="added">+${esc(item.added_lines || 0)}</span> / <span class="removed">-${esc(item.removed_lines || 0)}</span></span>
+      </button>`).join('') : '<div class="inspector-empty">尚无时光机快照。</div>';
+    const planHtml = plans.length ? plans.map(item => `
+      <div class="plan-item">
+        <span class="plan-main">
+          <span class="plan-title">${esc(item.title || item.plan_id || '变更计划')}</span>
+          <span class="plan-meta">${esc(item.file_count || 0)} 文件 · ${esc(item.operations_count || 0)} 操作 · ${esc(item.plan_id || '')}</span>
+        </span>
+        <span class="diff-stat"><span class="added">+${esc(item.added_lines || 0)}</span> / <span class="removed">-${esc(item.removed_lines || 0)}</span></span>
+      </div>`).join('') : '<div class="inspector-empty">尚无变更预演。</div>';
+    let detailHtml = '<div class="inspector-empty">点击上方快照查看双栏红绿 Diff 或统一 Diff。</div>';
+    if (detail && checkpoint) {
+      const files = detail.files || [];
+      const confirm = this.revertConfirm;
+      const confirmHtml = confirm && confirm.checkpoint_id === checkpoint.checkpoint_id ? `
+        <div class="revert-confirm">
+          <span>${confirm.path ? `确认撤回「${esc(confirm.path)}」？` : '确认撤回此快照中的全部文件？'}</span>
+          <label><input id="revertForce" type="checkbox"> 强制覆盖冲突</label>
+          <button class="danger" data-act="confirm-revert" data-cid="${esc(checkpoint.checkpoint_id)}" data-path="${esc(confirm.path || '')}">确认撤回</button>
+          <button data-act="cancel-revert">取消</button>
+        </div>` : '';
+      const filesHtml = files.map(file => {
+        const sideRows = Array.isArray(file.side_by_side) ? file.side_by_side : [];
+        const sideHtml = sideRows.length ? `
+          <div class="diff-side-head"><span>原文件</span><span>变更后</span></div>
+          ${sideRows.map(row => {
+            const leftClass = row.kind === 'removed' ? 'removed' : row.kind === 'modified' ? 'modified-left' : '';
+            const rightClass = row.kind === 'added' ? 'added' : row.kind === 'modified' ? 'modified-right' : '';
+            return `<div class="diff-row">
+              <div class="diff-cell ${leftClass}"><span class="diff-line-no">${esc(row.left_line ?? '')}</span><span class="diff-code">${esc(row.left ?? '')}</span></div>
+              <div class="diff-cell ${rightClass}"><span class="diff-line-no">${esc(row.right_line ?? '')}</span><span class="diff-code">${esc(row.right ?? '')}</span></div>
+            </div>`;
+          }).join('')}` : `<div class="inspector-empty">${file.binary ? '二进制文件不展示文本 Diff。' : '没有可展示的文本行。'}</div>`;
+        return `
+          <div class="diff-file">
+            <div class="diff-file-head">
+              <span class="diff-file-path" title="${esc(file.abs_path || file.path)}">${esc(file.path)}</span>
+              <span class="diff-stat"><span class="added">+${esc(file.added_lines || 0)}</span> / <span class="removed">-${esc(file.removed_lines || 0)}</span></span>
+              <button class="ghost danger" data-act="ask-revert" data-cid="${esc(checkpoint.checkpoint_id)}" data-path="${esc(file.path)}">↩️ 单文件撤回</button>
+            </div>
+            ${store.diffMode === 'unified' ? `<pre class="unified-diff">${esc(file.diff || detail.diff || '')}</pre>` : sideHtml}
+          </div>`;
+      }).join('');
+      detailHtml = `
+        <div class="inspector-section">
+          <div class="section-head"><span>🔀 ${esc(checkpoint.checkpoint_id)}</span><span class="badge">${esc(checkpoint.tool_name || '')}</span></div>
+          <div class="section-body">
+            <div class="diff-toolbar">
+              <div class="segmented">
+                <button class="${store.diffMode === 'side' ? 'active' : ''}" data-act="diff-mode" data-mode="side">双栏红绿对比</button>
+                <button class="${store.diffMode === 'unified' ? 'active' : ''}" data-act="diff-mode" data-mode="unified">统一 Diff</button>
+              </div>
+              <button class="danger" data-act="ask-revert" data-cid="${esc(checkpoint.checkpoint_id)}">↩️ 一键撤回此快照</button>
+            </div>
+            ${confirmHtml}
+            ${detail.diff_truncated ? '<div class="card-meta">Diff 已截断以避免界面过大。</div>' : ''}
+            ${filesHtml || '<div class="inspector-empty">此快照没有文件详情。</div>'}
+          </div>
+        </div>`;
+    }
+    return `
+      <div class="inspector-section">
+        <div class="section-head"><span>⏪ 时光机快照</span><span class="badge">${snapshots.length}</span></div>
+        <div class="section-body"><div class="checkpoint-list">${snapshotHtml}</div></div>
+      </div>
+      <div class="inspector-section">
+        <div class="section-head"><span>🧪 最近变更预演</span><span class="badge">${plans.length}</span></div>
+        <div class="section-body"><div class="plan-list">${planHtml}</div></div>
+      </div>
+      ${detailHtml}`;
+  }
+
+  async loadCheckpoint(checkpointId) {
+    if (!checkpointId) return;
+    try {
+      const res = await apiPost('/api/checkpoints/show', { checkpoint_id: checkpointId });
+      if (!res.ok) {
+        this.toast(res.error || '快照加载失败', 'error');
+        return;
+      }
+      store.checkpointDetail = res;
+      store.selectedCheckpointId = checkpointId;
+      store.inspectorOpen = true;
+      store.inspectorTab = 'checkpoints';
+      this.inspectorSignature = '';
+      renderAllViews();
+    } catch {
+      this.toast('快照加载失败', 'error');
+    }
+  }
+
+  renderBrowserInspector() {
+    if (!store.browser.length) return '<div class="inspector-empty">当前没有活动 CDP 浏览器会话。</div>';
+    return store.browser.map(item => {
+      const errors = item.recent_errors || item.errors || [];
+      const elementCount = item.element_count ?? (Array.isArray(item.elements) ? item.elements.length : 0);
+      return `
+        <div class="browser-card">
+          <div class="card-head">
+            <span class="card-title">${esc(item.title || item.session_id || '浏览器会话')}</span>
+            <span class="badge ${item.status === 'running' ? 'running' : item.status === 'exited' ? 'error' : ''}">${esc(item.status || 'unknown')}</span>
+            <button class="ghost danger" data-act="close-browser" data-session="${esc(item.session_id)}">⏹ 关闭会话</button>
+          </div>
+          <div class="card-meta"><span>会话 ${esc(item.session_id || 'default')}</span><span>元素 ${esc(elementCount)}</span><span>Console ${esc(item.console_error_count || 0)}</span><span>Network ${esc(item.network_error_count || 0)}</span></div>
+          ${item.url ? `<div class="card-url">${esc(safeUrl(item.url))}</div>` : ''}
+          ${errors.length ? `<ul class="error-list">${errors.slice(-10).map(error => `<li>${esc(typeof error === 'string' ? error : JSON.stringify(error))}</li>`).join('')}</ul>` : ''}
+        </div>`;
+    }).join('');
+  }
+
+  renderSubagentsInspector() {
+    if (!store.subagents.length) return '<div class="inspector-empty">派发 Codex 或 StepCode 子智能体后，可在这里查看实时输出。</div>';
+    const labels = { running: '运行中', completed: '已完成', failed: '失败', cancelled: '已终止', stopping: '终止中' };
+    const colors = { running: 'running', completed: 'done', failed: 'error', cancelled: '', stopping: 'running' };
+    return store.subagents.map(item => {
+      const output = [item.stdout_tail && `stdout\n${item.stdout_tail}`, item.stderr_tail && `stderr\n${item.stderr_tail}`].filter(Boolean).join('\n\n') || '暂无输出';
+      return `
+        <div class="subagent-card">
+          <div class="card-head">
+            <span class="card-title">${esc(item.agent || 'subagent')} · ${esc(item.mode || 'ask')}</span>
+            <span class="badge ${colors[item.status] || ''}">${esc(labels[item.status] || item.status || 'unknown')}</span>
+            <span class="job-time">${fmtMs(Number(item.elapsed_seconds || 0) * 1000)}</span>
+            ${item.status === 'running' ? `<button class="ghost danger" data-act="cancel-subagent" data-agent="${esc(item.subagent_id)}">⏹ 终止</button>` : ''}
+          </div>
+          <div class="card-meta"><span>${esc(item.subagent_id || '')}</span>${item.exit_code != null ? `<span>exit ${esc(item.exit_code)}</span>` : ''}${item.error ? `<span style="color:var(--err)">${esc(item.error)}</span>` : ''}</div>
+          <pre class="subagent-output">${esc(output)}</pre>
+        </div>`;
+    }).join('');
   }
 
   renderConvStrip(visibleConvs, curId) {
@@ -2183,11 +3164,20 @@ class HudView {
         const dur = s.status === 'running' ? '执行中…' : fmtMs(s.duration_ms);
         const sub = [s.subtitle, s.result_summary].filter(Boolean).join(' · ');
         const openAttr = this.openSteps.has(s.id) ? ' open' : '';
-        const pathActions = s.target_path ? `<div class="path-actions">
+        const checkpoint = checkpointForStep(s);
+        const artifact = artifactForStep(s);
+        const checkpointId = s.checkpoint_id || checkpoint?.checkpoint_id || '';
+        const artifactId = s.artifact_id || artifact?.artifact_id || '';
+        const reviewActions = [
+          checkpointId ? `<button class="ghost" data-act="step-diff" data-cid="${esc(checkpointId)}">🔀 查看 Diff</button>
+            <button class="ghost danger" data-act="step-revert" data-cid="${esc(checkpointId)}">↩️ 撤回</button>` : '',
+          artifactId ? `<button class="ghost" data-act="step-preview" data-artifact="${esc(artifactId)}">✨ 预览</button>` : '',
+        ].join('');
+        const pathActions = s.target_path ? `
           <button class="ghost" data-act="path-action" data-action="reveal">📂 定位</button>
           <button class="ghost" data-act="path-action" data-action="open">📄 打开</button>
-          <button class="ghost" data-act="path-action" data-action="copy">📋 复制路径</button>
-        </div>` : '';
+          <button class="ghost" data-act="path-action" data-action="copy">📋 复制路径</button>` : '';
+        const actionBar = reviewActions || pathActions ? `<div class="path-actions">${reviewActions}${pathActions}</div>` : '';
         const pre = s.preview ? `<pre>${esc(s.preview)}</pre>` : '';
         return `
           <details class="step" data-id="${s.id}" data-status="${s.status}" data-path="${esc(s.target_path)}"${openAttr}>
@@ -2200,7 +3190,7 @@ class HudView {
                 <span>${esc(sub)}</span>
                 <span>${esc(s.time_str)} · ${esc(s.tool)}</span>
               </div>
-              ${pathActions}
+              ${actionBar}
             </summary>${pre}
           </details>
         `;
@@ -2266,6 +3256,16 @@ function applyState(state) {
   store.conversations = state.conversations || [];
   store.items = state.items || [];
   store.routing = state.routing || store.routing;
+  store.settings = state.settings || store.settings;
+  store.progress = state.progress || { focus: '', steps: [], conv_id: null, updated_at: null };
+  store.checkpoints = state.checkpoints || [];
+  store.artifacts = state.artifacts || [];
+  store.plans = state.plans || [];
+  store.browser = state.browser || [];
+  store.subagents = state.subagents || [];
+  if (!store.artifacts.some(item => item.artifact_id === store.selectedArtifactId)) {
+    store.selectedArtifactId = store.artifacts[0]?.artifact_id || null;
+  }
 }
 
 function applyCall(msg) {
@@ -2357,6 +3357,8 @@ async function bootstrap() {
       } else if (msg.type === 'job' && msg.job) {
         applyJob(msg.job);
         return;
+      } else {
+        applyRuntimeEvent(msg);
       }
       renderAllViews();
     } catch {}
@@ -2433,6 +3435,46 @@ async def _monitor_action(hub: ActivityHub, path: str, body: dict[str, Any]) -> 
         except OSError as exc:
             raise ToolError(f"无法操作此路径。{exc}") from None
         return {"ok": True, "path": resolved}
+    if path == "/api/settings":
+        if hub.runtime is None:
+            raise ToolError("运行时尚未就绪。")
+        updated = await asyncio.to_thread(hub.runtime.apply_settings, body)
+        hub._on_runtime_event("settings", {"settings": updated})
+        return {"ok": True, "settings": updated}
+    if path == "/api/checkpoints/show":
+        if hub.runtime is None:
+            raise ToolError("运行时尚未就绪。")
+        detail = await asyncio.to_thread(
+            hub.runtime.checkpoints.inspect, "show", str(body.get("checkpoint_id", "")), body.get("path"),
+        )
+        return {"ok": True, **detail}
+    if path == "/api/checkpoints/revert":
+        if hub.runtime is None:
+            raise ToolError("运行时尚未就绪。")
+        paths = body.get("paths") if isinstance(body.get("paths"), list) else None
+        result = await asyncio.to_thread(
+            hub.runtime.checkpoints.revert, str(body.get("checkpoint_id", "")), paths,
+            bool(body.get("dry_run", False)), bool(body.get("force", False)),
+        )
+        return {"ok": True, **result}
+    if path == "/api/artifacts/preview":
+        if hub.runtime is None:
+            raise ToolError("运行时尚未就绪。")
+        artifact = await asyncio.to_thread(
+            hub.runtime.artifacts.inspect, "preview", body.get("path"), body.get("artifact_id"), str(body.get("title") or ""),
+        )
+        return {"ok": True, "artifact": artifact}
+    if path == "/api/subagents/cancel":
+        if hub.runtime is None:
+            raise ToolError("运行时尚未就绪。")
+        subagent = await asyncio.to_thread(hub.runtime.subagents.cancel, str(body.get("subagent_id", "")))
+        return {"ok": True, "subagent": subagent}
+    if path == "/api/browser/close":
+        if hub.runtime is None:
+            raise ToolError("运行时尚未就绪。")
+        result = await asyncio.to_thread(hub.runtime.browser.act, "close", str(body.get("session_id") or "default"))
+        hub._on_runtime_event("browser_closed", result)
+        return {"ok": True, **result}
     return None
 
 
@@ -2479,7 +3521,9 @@ async def _handle_monitor_http(hub: ActivityHub, reader: asyncio.StreamReader, w
             method, raw_target, _version = request_line.decode("latin-1").split()
             if not raw_target.startswith("/") or raw_target.startswith("//"):
                 raise ValueError("Invalid request target")
-            path = urllib.parse.urlsplit(raw_target).path
+            parsed_url = urllib.parse.urlsplit(raw_target)
+            path = parsed_url.path
+            query = urllib.parse.parse_qs(parsed_url.query)
             size = len(request_line)
             while True:
                 line = await reader.readline()
@@ -2515,6 +3559,28 @@ async def _handle_monitor_http(hub: ActivityHub, reader: asyncio.StreamReader, w
                     _json_response(writer, {"ok": False, "error": "未知的 HUD 请求。"}, "404 Not Found")
                 else:
                     _json_response(writer, result)
+        elif method == "GET" and (artifact_match := re.fullmatch(r"/artifact/([A-Za-z0-9_-]{8,64})/raw", path)):
+            if hub.runtime is None:
+                _json_response(writer, {"ok": False, "error": "交付物预览不可用。"}, "404 Not Found")
+            else:
+                cap = (query.get("cap") or [""])[0]
+                try:
+                    data, mime, extra_headers = await asyncio.to_thread(
+                        hub.runtime.artifacts.resolve_raw_preview, artifact_match.group(1), cap,
+                    )
+                except ToolError:
+                    _json_response(writer, {"ok": False, "error": "交付物预览令牌无效或已过期。"}, "403 Forbidden")
+                else:
+                    header_lines = [
+                        "HTTP/1.1 200 OK", f"Content-Type: {mime}", "Cache-Control: no-store",
+                        "Connection: close", "Referrer-Policy: no-referrer",
+                    ]
+                    for name, value in extra_headers.items():
+                        if name.casefold() in {"content-length", "connection", "x-frame-options"}:
+                            continue
+                        header_lines.append(f"{name}: {value}")
+                    header_lines.append(f"Content-Length: {len(data)}")
+                    writer.write("\r\n".join(header_lines).encode("latin-1") + b"\r\n\r\n" + data)
         elif method == "GET" and path == "/":
             body = MONITOR_HTML.replace("__HUD_TOKEN__", html.escape(hub.hud_token, quote=True)).encode("utf-8")
             writer.write(

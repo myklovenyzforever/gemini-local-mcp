@@ -145,25 +145,25 @@ def build_server_instructions(scope: ScopeConfig) -> str:
 
     return (
         f"{scope_desc}\n"
-        "Work like a fast, methodical coding agent (Antigravity workflow):\n"
-        "1. Explore efficiently with read-only tools first: use `directory_tree` to view project layout, "
-        "`search_text` / `search_names` (pass a specific drive or folder path) to locate code, `file_outline` to inspect large files, and "
-        "`read_text(start_line=..., end_line=..., with_line_numbers=True)` or `read_files_batch` to read multiple ranges in one round-trip.\n"
-        "2. Edit cleanly and minimize confirmation prompts: prefer `edit_text` for surgical single-file hunks, "
-        "and bundle multi-file changes into ONE `apply_edits` call instead of calling `write_text` repeatedly.\n"
-        "3. Verify changes with `run_command` (PowerShell/cmd, pass explicit `cwd` inside the project folder) "
-        "to run tests, linters, builds, git status/diff, or scripts before reporting completion.\n"
-        "4. Use read_document for Office files and PDFs, and write_document to create Word documents or Excel workbooks. "
-        "Use view_image with crop_box=[x, y, width, height] to inspect an image region in original pixels before scaling. "
-        "Use capture_screen or read_clipboard for other vision inputs. "
-        "Use write_clipboard to copy text. Compare revisions with git_status_diff and compare_files. "
-        "Use inspect_archive and manage_archive for bundles, and query_sqlite for read-only data inspection.\n"
-        "5. Start or stop long commands with background_job_control and check them with background_job_status. "
-        "Use system_diagnostics and inspect_processes_ports for local troubleshooting, http_fetch for public web content, "
-        "http_download to save public files to an authorized path, "
-        "and memory_read and memory_write for reusable notes.\n"
-        "6. Respect safety boundaries: `recycle_path` moves files to the Windows Recycle Bin; NTFS symlinks/junctions "
-        "and protected system/credential paths are blocked."
+        "Work like a fast, methodical Antigravity coding agent:\n"
+        "1. For multi-step work, publish a live checklist with `task_progress`. Explore with `directory_tree`, "
+        "`search_text` / `search_names` (ripgrep-accelerated), `file_outline`, and batched reads; use `code_intel` "
+        "for symbol definitions, references, and static diagnostics.\n"
+        "2. Prefer read-only `plan_changes` to preview a multi-file diff, then confirm it once with "
+        "`apply_change_plan` and its expected_sha256 for atomic writes. All file writes are automatically snapshotted; "
+        "use `checkpoint_inspect` / `checkpoint_revert` for quick rollback.\n"
+        "3. Validate with `run_checks` for concurrent syntax, test, and build commands. For frontend pages, use "
+        "`browser_inspect` / `browser_act` to verify real rendering, interaction, console errors, and network failures.\n"
+        "4. For complex refactors or cross-review, dispatch a local `subagent_dispatch` to `codex` or `stepcode`, "
+        "then poll with `subagent_status`.\n"
+        "5. Create DOCX/XLSX/PPTX with `write_document` and optionally `office_export`; create HTML/Markdown/SVG/Mermaid "
+        "deliverables and use `artifact_inspect(action='preview', ...)` for live right-panel preview. "
+        "Use `desktop_inspect` / `desktop_act` for safe GUI automation.\n"
+        "6. Use read_document for Office/PDF input, view_image with crop_box for image detail, and capture_screen or "
+        "read_clipboard for other vision input. Use background_job_control/background_job_status for long commands, "
+        "http_fetch/http_download for public web resources, and memory_read/memory_write for reusable notes.\n"
+        "7. Respect safety boundaries: recycle_path uses the Windows Recycle Bin; NTFS symlinks/junctions and protected "
+        "system/credential paths are blocked."
     )
 
 
@@ -208,12 +208,14 @@ def create_server(
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
         if activity_hub is not None:
-            activity_hub.attach_job_manager(job_manager, asyncio.get_running_loop())
+            loop = asyncio.get_running_loop()
+            if hasattr(activity_hub, "bind_loop"):
+                activity_hub.bind_loop(loop)
+            activity_hub.attach_job_manager(runtime.jobs, loop)
         try:
             yield
         finally:
-            if jobs is None:
-                await asyncio.to_thread(job_manager.shutdown)
+            await asyncio.to_thread(runtime.shutdown, include_jobs=(jobs is None))
 
     mcp = FastMCP("Windows local MCP", instructions=build_server_instructions(scope), auth=auth, middleware=mw, lifespan=lifespan)
     excluded = [*scope.excluded_paths, PRIVATE]
@@ -225,10 +227,6 @@ def create_server(
         roots=list(scope.roots) if scope.roots else None,
         excluded_paths=excluded,
     )
-    job_manager = register_power_tools(mcp, files, storage_dir=storage_dir, jobs=jobs)
-    if activity_hub is not None:
-        activity_hub.attach_files(files)
-
     for tool in (
         files.list_directory,
         files.directory_tree,
@@ -360,6 +358,13 @@ def create_server(
             "stdout_truncated": stdout.truncated,
             "stderr_truncated": stderr.truncated,
         }
+
+    runtime = register_power_tools(mcp, files, storage_dir=storage_dir, jobs=jobs)
+    mcp._power_runtime = runtime
+    if activity_hub is not None:
+        activity_hub.attach_files(files)
+        if hasattr(activity_hub, "attach_runtime"):
+            activity_hub.attach_runtime(runtime)
 
     return mcp
 
