@@ -1,4 +1,5 @@
 import base64
+import codecs
 import csv
 import io
 import math
@@ -18,6 +19,11 @@ from power_windows import image_dimensions
 
 XML_LIMIT = 32 * 1024 * 1024
 PDF_TEXT_LIMIT = 64 * 1024
+SHEET_XML_BUDGET = 32 * 1024 * 1024
+SHARED_XML_BUDGET = 8 * 1024 * 1024
+CSV_BYTE_BUDGET = 32 * 1024 * 1024
+TABLE_CELL_BUDGET = 128 * 1024
+TABLE_CHAR_BUDGET = 1024 * 1024
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 SHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -163,7 +169,7 @@ def _relationships(package: zipfile.ZipFile, part: str, *, optional: bool = Fals
     return targets
 
 
-def _cell_value(cell: ET.Element, strings: list[str]):
+def _cell_value(cell: ET.Element):
     kind = cell.get("t", "n")
     if kind == "inlineStr":
         return _text(cell)
@@ -176,9 +182,9 @@ def _cell_value(cell: ET.Element, strings: list[str]):
             return None
     if kind == "s":
         index = int(raw)
-        if not 0 <= index < len(strings):
+        if index < 0:
             raise ToolError("A worksheet cell refers to a missing shared string.")
-        return strings[index]
+        return (index,)  # Resolved after reading the requested rows.
     if kind == "b":
         return raw == "1"
     if kind == "n":
@@ -191,6 +197,89 @@ def _cell_value(cell: ET.Element, strings: list[str]):
             except ValueError:
                 pass
     return raw
+
+
+class _BudgetReached(Exception):
+    pass
+
+
+class _BudgetReader(io.RawIOBase):
+    def __init__(self, stream, limit: int, *, xml: bool = False):
+        self.stream = stream
+        self.remaining = limit
+        self.xml = xml
+        self.tail = b""
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if not self.remaining:
+            if self.stream.read(1):
+                raise _BudgetReached
+            return 0
+        block = self.stream.read(min(len(buffer), self.remaining))
+        self.remaining -= len(block)
+        if self.xml:
+            probe = self.tail + block.replace(b"\0", b"")
+            if b"<!DOCTYPE" in probe:
+                raise ToolError("Document XML uses an unsupported document type declaration.")
+            self.tail = probe[-8:]
+        buffer[:len(block)] = block
+        return len(block)
+
+
+def _xml_records(package, member, tag, limit):
+    # Detach completed records from their parent so iterparse retains only one row/string.
+    with package.open(member) as raw:
+        stack = []
+        record = None
+        for event, node in ET.iterparse(_BudgetReader(raw, limit, xml=True), events=("start", "end")):
+            if event == "start":
+                if _name(node.tag) == tag and record is None:
+                    record = node
+                    yield event, node
+                stack.append(node)
+            else:
+                stack.pop()
+                if node is record:
+                    yield event, node
+                    record = None
+                if record is None and stack:
+                    stack[-1].remove(node)
+                    node.clear()
+
+
+def _sheet_row(row: ET.Element):
+    col = 0
+    values = []
+    for cell in row.findall("{*}c"):
+        reference = cell.get("r", "")
+        if reference:
+            match = re.fullmatch(r"([A-Za-z]{1,3})[1-9][0-9]*", reference)
+            if not match:
+                raise ToolError("The worksheet contains an invalid cell reference.")
+            col = 0
+            for letter in match[1].upper():
+                col = 26 * col + ord(letter) - ord("A") + 1
+        else:
+            col += 1
+        if not 1 <= col <= 16_384:
+            raise ToolError("The worksheet exceeds the Excel column limit.")
+        if len(values) < col:
+            values.extend([None] * (col - len(values)))
+        values[col - 1] = _cell_value(cell)
+    return values
+
+
+def _row_page(kind, sheets, selected, start, rows, total, reason, *, byte_offset=None, next_byte_offset=None):
+    resumable = bool(reason and rows)
+    return {"format": kind, "sheets": sheets, "sheet": selected, "start_row": start,
+            "rows": rows, "markdown": _table(rows), "total_rows": total,
+            "next_row": start + len(rows) if resumable else None,
+            "next_byte_offset": next_byte_offset if resumable else None,
+            "byte_offset": byte_offset, "resumable": resumable,
+            "truncated": bool(reason), "budget_reason": reason}
 
 
 def _spreadsheet(package: zipfile.ZipFile, sheet: str | None, start_row: int, max_rows: int) -> dict:
@@ -209,61 +298,126 @@ def _spreadsheet(package: zipfile.ZipFile, sheet: str | None, start_row: int, ma
     if not target or not target[1].endswith(".xml"):
         raise ToolError("The selected worksheet has no internal XML part.")
 
-    shared = _read_xml(package, "xl/sharedStrings.xml", optional=True)
-    strings = [_text(entry) for entry in shared.findall("{*}si")] if shared is not None else []
-    worksheet = _read_xml(package, target[1])
-    data: dict[int, list] = {}
-    row_number = total_rows = 0
-    for row in worksheet.findall("{*}sheetData/{*}row"):
-        row_number = int(row.get("r", str(row_number + 1)))
-        total_rows = max(total_rows, row_number)
-        if not start_row <= row_number < start_row + max_rows:
-            continue
-        col = 0
-        values = []
-        for cell in row.findall("{*}c"):
-            reference = cell.get("r", "")
-            if reference:
-                match = re.fullmatch(r"([A-Za-z]{1,3})[1-9][0-9]*", reference)
-                if not match:
-                    raise ToolError("The worksheet contains an invalid cell reference.")
-                col = 0
-                for letter in match[1].upper():
-                    col = 26 * col + ord(letter) - ord("A") + 1
-            else:
-                col += 1
-            if not 1 <= col <= 16_384:
-                raise ToolError("The worksheet exceeds the Excel column limit.")
-            if len(values) < col:
-                values.extend([None] * (col - len(values)))
-            values[col - 1] = _cell_value(cell, strings)
-        data[row_number] = values
-
-    rows = [data.get(number, []) for number in range(start_row, min(total_rows + 1, start_row + max_rows))]
-    return {
-        "format": "xlsx", "sheets": list(sheets), "sheet": selected, "total_rows": total_rows,
-        "start_row": start_row, "rows": rows, "markdown": _table(rows),
-    }
-
-
-def _delimited(path: Path, start_row: int, max_rows: int) -> dict:
-    with path.open("rb") as stream:
-        raw = stream.read(XML_LIMIT + 1)
-    if len(raw) > XML_LIMIT:
-        raise ToolError("Delimited files must be at most 32 MiB.")
+    rows, needed = [], set()
+    number = width = 0
+    reason = None
+    records = _xml_records(package, target[1], "row", SHEET_XML_BUDGET)
     try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = raw.decode("gb18030")
+        for event, row in records:
+            if event == "start":
+                number = int(row.get("r", number + 1))
+                while start_row + len(rows) < number and len(rows) < max_rows:
+                    rows.append([])
+                if len(rows) >= max_rows:
+                    reason = "max_rows"
+                    break
+            elif number >= start_row:
+                values = _sheet_row(row)
+                width = max(width, len(values))
+                if width * (len(rows) + 1) > TABLE_CELL_BUDGET:
+                    reason = "table_cells"
+                    break
+                needed.update(v[0] for v in values if isinstance(v, tuple))
+                rows.append(values)
+    except _BudgetReached:
+        reason = "sheet_bytes"
+    finally:
+        records.close()
+    total = None if reason else number
+    strings = {}
+    if needed:
+        member = "xl/sharedStrings.xml"
+        if member not in package.namelist():
+            raise ToolError("The workbook is missing its shared strings.")
+        records = _xml_records(package, member, "si", SHARED_XML_BUDGET)
+        try:
+            index = 0
+            for event, entry in records:
+                if event == "end":
+                    if index in needed:
+                        strings[index] = _text(entry)
+                        needed.remove(index)
+                        if not needed:
+                            break
+                    index += 1
+        except _BudgetReached:
+            reason = "shared_string_bytes"
+        finally:
+            records.close()
+        if needed and reason != "shared_string_bytes":
+            raise ToolError("A worksheet cell refers to a missing shared string.")
+    chars = 0
+    for index, row in enumerate(rows):
+        if any(isinstance(v, tuple) and v[0] in needed for v in row):
+            del rows[index:]
+            break
+        row[:] = [strings[v[0]] if isinstance(v, tuple) else v for v in row]
+        chars += sum(len(v) for v in row if isinstance(v, str))
+        if chars > TABLE_CHAR_BUDGET:
+            reason = "table_chars"
+            del rows[index:]
+            break
+    return _row_page("xlsx", list(sheets), selected, start_row, rows, total, reason)
+
+
+def _delimited(path: Path, start_row: int, max_rows: int, stream, byte_offset: int | None = None) -> dict:
     kind = path.suffix.casefold()[1:]
-    rows, total_rows = [], 0
-    for total_rows, row in enumerate(csv.reader(io.StringIO(text, newline=""), delimiter="\t" if kind == "tsv" else ","), 1):
-        if start_row <= total_rows < start_row + max_rows:
-            rows.append(row)
-    return {
-        "format": kind, "sheets": [path.stem], "sheet": path.stem, "total_rows": total_rows,
-        "start_row": start_row, "rows": rows, "markdown": _table(rows),
-    }
+    if byte_offset is not None and (type(byte_offset) is not int or byte_offset < 0):
+        raise ToolError("byte_offset must be a nonnegative integer or null.")
+    for encoding in ("utf-8-sig", "gb18030"):
+        stream.seek(byte_offset or 0)
+        rows = []
+        number = start_row - 1 if byte_offset else 0
+        width = chars = consumed = 0
+        reason = None
+        last_row_end = byte_offset or 0
+        decoder = codecs.getincrementaldecoder(encoding)()
+
+        def lines():
+            nonlocal consumed
+            while True:
+                remaining = CSV_BYTE_BUDGET - consumed
+                if remaining <= 0:
+                    if stream.read(1):
+                        raise _BudgetReached
+                    return
+                raw = stream.readline(remaining + 1)
+                if not raw:
+                    return
+                consumed += len(raw)
+                if len(raw) > remaining:
+                    raise _BudgetReached
+                yield decoder.decode(raw)
+
+        try:
+            for row in csv.reader(lines(), delimiter="\t" if kind == "tsv" else ","):
+                number += 1
+                last_row_end = stream.tell()
+                if number < start_row:
+                    continue
+                width = max(width, len(row))
+                chars += sum(map(len, row))
+                if width * (len(rows) + 1) > TABLE_CELL_BUDGET or chars > TABLE_CHAR_BUDGET:
+                    reason = "table_size"
+                    break
+                rows.append(row)
+                if len(rows) == max_rows:
+                    position = stream.tell()
+                    reason = "max_rows" if stream.read(1) else None
+                    stream.seek(position)
+                    break
+        except UnicodeDecodeError:
+            if encoding == "utf-8-sig":
+                continue
+            raise
+        except _BudgetReached:
+            reason = "csv_bytes"
+        next_byte_offset = last_row_end if reason and rows else None
+        total = number if not reason and byte_offset is None else None
+        return _row_page(
+            kind, [path.stem], path.stem, start_row, rows, total, reason,
+            byte_offset=byte_offset, next_byte_offset=next_byte_offset,
+        )
 
 
 def _slide_notes(package: zipfile.ZipFile, member: str, number: int) -> str:
@@ -339,7 +493,8 @@ def _presentation(package: zipfile.ZipFile, start_page: int, end_page: int) -> d
     }
 
 
-def _pdf_document(path: Path, start_page: int, end_page: int) -> dict:
+def _pdf_document(path: Path, start_page: int, end_page: int, files: ScopedFiles | None = None,
+                  page_char_offset: int = 0) -> dict:
     try:
         from pypdf import PdfReader
         from pypdf.errors import PdfReadError
@@ -347,7 +502,7 @@ def _pdf_document(path: Path, start_page: int, end_page: int) -> dict:
         raise ToolError("PDF text extraction requires pypdf. Install it with pip install 'pypdf>=5.0.0'.") from None
 
     try:
-        with path.open("rb") as stream:
+        with (files.open_checked(path) if files else path.open("rb")) as stream:
             reader = PdfReader(stream)
             if reader.is_encrypted and not reader.decrypt(""):
                 raise ToolError("Password-protected PDFs are not supported.")
@@ -363,27 +518,51 @@ def _pdf_document(path: Path, start_page: int, end_page: int) -> dict:
                     stack.append(iter(entry))
                 elif (title := getattr(entry, "title", None)):
                     outline.append(str(title)[:512])
+            if type(page_char_offset) is not int or page_char_offset < 0:
+                raise ToolError("page_char_offset must be a nonnegative integer.")
             pages = []
             remaining = PDF_TEXT_LIMIT
             end = min(total, end_page, start_page + 39)
-            truncated = end < min(total, end_page)
+            clipped_page = False
+            next_page = None
+            next_page_char_offset = 0
             for number in range(start_page, end + 1):
-                text = (reader.pages[number - 1].extract_text() or "").encode("utf-8", errors="replace")
-                if len(text) > remaining:
-                    truncated = True
-                pages.append({"page": number, "text": text[:remaining].decode("utf-8", errors="ignore")})
-                remaining -= min(len(text), remaining)
-                if not remaining:
-                    truncated = truncated or number < end
+                text = reader.pages[number - 1].extract_text() or ""
+                offset = page_char_offset if number == start_page else 0
+                if offset > len(text):
+                    raise ToolError("page_char_offset is beyond the end of the requested PDF page.")
+                if offset == len(text) and number == start_page and page_char_offset:
+                    continue
+                segment = text[offset:]
+                clipped = len(segment) > remaining
+                portion = segment[:remaining]
+                pages.append({"page": number, "text": portion, "text_truncated": clipped})
+                remaining -= len(portion)
+                if clipped:
+                    clipped_page = True
+                    next_page = number
+                    next_page_char_offset = offset + len(portion)
                     break
+                if remaining == 0:
+                    next_page = number + 1 if number < total else None
+                    break
+            if next_page is None and pages and pages[-1]["page"] < total:
+                next_page = pages[-1]["page"] + 1
     except (PdfReadError, OSError, ValueError) as exc:
         raise ToolError(f"Could not read the PDF: {exc}") from None
     return {"format": "pdf", "total_pages": total, "metadata": metadata, "outline_titles": outline,
-            "pages": pages, "truncated": truncated}
+            "pages": pages, "next_page": next_page, "next_page_char_offset": next_page_char_offset,
+            "page_char_offset": page_char_offset, "truncated": clipped_page or next_page is not None}
 
 
-def read_document(path: Path, sheet: str | None, start_page: int, end_page: int, start_row: int, max_rows: int) -> dict:
+def read_document(path: Path, sheet: str | None, start_page: int, end_page: int, start_row: int, max_rows: int,
+                  *, files: ScopedFiles | None = None, byte_offset: int | None = None,
+                  page_char_offset: int = 0) -> dict:
     suffix = path.suffix.casefold()
+    if byte_offset is not None and suffix not in (".csv", ".tsv"):
+        raise ToolError("byte_offset is only supported for CSV and TSV documents.")
+    if page_char_offset and suffix != ".pdf":
+        raise ToolError("page_char_offset is only supported for PDF documents.")
     if suffix in (".pdf", ".pptx") and not 1 <= start_page <= end_page:
         raise ToolError("Use positive page numbers with start_page <= end_page.")
     if suffix in (".xlsx", ".csv", ".tsv") and (start_row < 1 or max_rows < 1):
@@ -391,13 +570,14 @@ def read_document(path: Path, sheet: str | None, start_page: int, end_page: int,
     max_rows = min(max_rows, 300)
     try:
         if suffix == ".pdf":
-            return _pdf_document(path, start_page, end_page)
+            return _pdf_document(path, start_page, end_page, files, page_char_offset)
         if suffix in (".csv", ".tsv"):
             if sheet is not None and sheet != path.stem:
                 raise ToolError("Delimited files have one sheet named after the file.")
-            return _delimited(path, start_row, max_rows)
+            with (files.open_checked(path) if files else path.open("rb")) as stream:
+                return _delimited(path, start_row, max_rows, stream, byte_offset)
         if suffix in (".docx", ".xlsx", ".pptx"):
-            with zipfile.ZipFile(path) as package:
+            with (files.open_checked(path) if files else path.open("rb")) as stream, zipfile.ZipFile(stream) as package:
                 if suffix == ".docx":
                     return _word_document(package)
                 if suffix == ".xlsx":
@@ -731,7 +911,7 @@ def _write_word(package: zipfile.ZipFile, files: ScopedFiles, title: str, blocks
             if type(inches) not in (int, float) or not 0 < inches <= 22:
                 raise ToolError("Image width_inches must be a positive number, at most 22 inches.")
             source = files.file_path(path)
-            with source.open("rb") as stream:
+            with files.open_checked(source) as stream:
                 data = stream.read(16 * 1024 * 1024 + 1)
             image_bytes += len(data)
             if len(data) > 16 * 1024 * 1024 or image_bytes > 64 * 1024 * 1024:
@@ -1125,7 +1305,7 @@ def _write_presentation(
         image_path = spec.get("image_path", "")
         if image_path:
             source = files.file_path(image_path)
-            with source.open("rb") as stream:
+            with files.open_checked(source) as stream:
                 data = stream.read(16 * 1024 * 1024 + 1)
             image_bytes += len(data)
             if len(data) > 16 * 1024 * 1024 or image_bytes > 64 * 1024 * 1024:
@@ -1196,27 +1376,28 @@ def write_document(
     suffix = Path(path).suffix.casefold()
     if suffix not in (".docx", ".xlsx", ".pptx"):
         raise ToolError("Choose a .docx, .xlsx, or .pptx destination.")
+    checkpoint = {}
     if suffix == ".pptx":
         if blocks is not None or sheets is not None:
             raise ToolError("Use slides for .pptx; blocks and sheets are not supported.")
         slide_specs = slides if slides is not None else ([{"title": title}] if title else [])
-        with files.staged_file(path, overwrite=overwrite) as (destination, output):
+        with files.staged_file(path, overwrite=overwrite, checkpoint=checkpoint) as (destination, output):
             with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as package:
                 image_count, slide_count = _write_presentation(package, files, title, slide_specs)
             result = {
                 "path": files.display_path(destination), "format": "pptx", "bytes_written": output.tell(),
                 "slide_count": slide_count, "images": image_count,
             }
-        return result
+        return {**result, "checkpoint": checkpoint}
     if slides is not None:
         raise ToolError("Use slides only for .pptx destinations.")
     if (suffix == ".xlsx" and blocks) or (suffix == ".docx" and sheets):
         raise ToolError("Use blocks for .docx and sheets for .xlsx.")
-    with files.staged_file(path, overwrite=overwrite) as (destination, output):
+    with files.staged_file(path, overwrite=overwrite, checkpoint=checkpoint) as (destination, output):
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as package:
             if suffix == ".xlsx":
                 details = {"sheets": _write_workbook(package, sheets if sheets is not None else [{"name": "Sheet1"}])}
             else:
                 details = {"block_count": len(blocks or []), "images": _write_word(package, files, title, blocks or [])}
         result = {"path": files.display_path(destination), "format": suffix[1:], "bytes_written": output.tell(), **details}
-    return result
+    return {**result, "checkpoint": checkpoint}

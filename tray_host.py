@@ -10,7 +10,6 @@ import os
 import queue
 import re
 import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -67,6 +66,13 @@ ID_TOOL_PROFILE_AUTOMATION = 1014
 ID_TOGGLE_DESKTOP_CONTROL = 1015
 ID_TOGGLE_DOCK_FOLLOW = 1017
 ID_TOGGLE_AUTO_COMPANION = 1018
+ID_STATUS = 1019
+ID_SERVICE_STATUS = 1020
+ID_RECONNECT = 1021
+ID_DOCK_SNAP = 1022
+
+TERMINAL_LIMIT = 100
+ACTIVE_STATUSES = {"running", "stopping", "queued", "pending", "starting"}
 
 TOOL_PROFILES = (
     ("all", ID_TOOL_PROFILE_ALL, "全能模式（全部工具）", "全能"),
@@ -81,6 +87,7 @@ STATUS_COLORS = {
     "green": ((34, 197, 94), (74, 222, 128)),
     "yellow": ((245, 158, 11), (251, 191, 36)),
     "red": ((239, 68, 68), (248, 113, 113)),
+    "blue": ((59, 130, 246), (125, 211, 252)),
 }
 SPARKLE_COLORS = ((59, 130, 246), (124, 92, 250), (224, 99, 119))
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -247,9 +254,9 @@ def _create_bitmap_icon(status: str, size: int) -> int:
         win32gui.DeleteObject(color)
 
 
-def create_status_icon(status: str) -> int:
+def create_status_icon(status: str, size: int | None = None) -> int:
     user32 = ctypes.windll.user32
-    icon_px = max(32, min(64, user32.GetSystemMetrics(win32con.SM_CXSMICON) * 2))
+    icon_px = size or max(32, min(64, user32.GetSystemMetrics(win32con.SM_CXSMICON) * 2))
     png = render_status_icon_png(status)
     create_icon = user32.CreateIconFromResourceEx
     create_icon.argtypes = (ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD, ctypes.c_int, ctypes.c_int, wintypes.UINT)
@@ -258,56 +265,68 @@ def create_status_icon(status: str) -> int:
     return icon or _create_bitmap_icon(status, icon_px)
 
 
-def append_menu(menu: int, text: str, command_id: int, checked: bool = False, separator: bool = False) -> None:
+def append_menu(menu: int, text: str, command_id: int, checked: bool = False, *, disabled: bool = False) -> None:
     flags = win32con.MF_STRING
     if checked:
         flags |= win32con.MF_CHECKED
-    if separator:
-        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
-        return
+    if disabled:
+        flags |= win32con.MF_GRAYED
     win32gui.AppendMenu(menu, flags, command_id, text)
+
+
+def append_submenu(menu: int, text: str) -> int:
+    child = win32gui.CreatePopupMenu()
+    try:
+        win32gui.AppendMenu(menu, win32con.MF_POPUP, child, text)
+    except Exception:
+        win32gui.DestroyMenu(child)
+        raise
+    return child
 
 
 def build_menu(
     routing_mode: str,
     notifications_enabled: bool,
-    autostart_installed: bool,
+    autostart_installed: bool | None,
     tool_profile: str = "all",
-    desktop_enabled: bool = True,
+    desktop_enabled: bool = False,
     dock_follow: bool = False,
     auto_companion: bool = True,
+    summary: str = "正在检测本地工作台",
+    services: str = "正在检测服务",
 ) -> int:
     menu = win32gui.CreatePopupMenu()
     routing_label = "已锁定" if routing_mode == "locked" else "智能自动"
     selected_profile = tool_profile if isinstance(tool_profile, str) and tool_profile in TOOL_PROFILE_LABELS else "all"
-    profile_label = TOOL_PROFILE_LABELS[selected_profile]
-    append_menu(menu, "打开实时工作台 (HUD)", ID_OPEN_HUD)
-    append_menu(menu, "双窗磁吸同步最小化/唤醒", ID_TOGGLE_DOCK_FOLLOW, checked=dock_follow)
-    append_menu(menu, "打开 Gemini 时自动弹出 3:1 工作台", ID_TOGGLE_AUTO_COMPANION, checked=auto_companion)
-    append_menu(menu, f"切换对话分流：当前 [{routing_label}]", ID_TOGGLE_ROUTING)
-    append_menu(menu, "热重启 MCP 服务", ID_RESTART_MCP)
-    append_menu(menu, "", 0, separator=True)
-    append_menu(menu, "启动全部服务", ID_START_ALL)
-    append_menu(menu, "停止全部服务", ID_STOP_ALL)
-    append_menu(menu, "", 0, separator=True)
-    append_menu(menu, "运行健康体检 (Doctor)", ID_DOCTOR)
-    append_menu(menu, "打开日志目录 (.private)", ID_OPEN_LOGS)
-    append_menu(menu, "桌面完成/报错提醒", ID_TOGGLE_NOTIFICATIONS, checked=notifications_enabled)
-    autostart_label = "开机自动启动（已启用）" if autostart_installed else "开机自动启动（未启用）"
-    append_menu(menu, autostart_label, ID_TOGGLE_AUTOSTART, checked=autostart_installed)
-    append_menu(menu, "", 0, separator=True)
-    profile_menu = win32gui.CreatePopupMenu()
     try:
+        append_menu(menu, "打开工作台", ID_OPEN_HUD)
+        append_menu(menu, "随 Gemini 自动伴随", ID_TOGGLE_AUTO_COMPANION, checked=auto_companion)
+        append_menu(menu, summary, ID_STATUS, disabled=True)
+        workbench = append_submenu(menu, "工作台")
+        append_menu(workbench, "与 Gemini 并排显示", ID_DOCK_SNAP)
+        append_menu(workbench, "同步最小化与恢复", ID_TOGGLE_DOCK_FOLLOW, checked=dock_follow)
+        append_menu(workbench, f"对话分流模式（{routing_label}）", ID_TOGGLE_ROUTING)
+        connection = append_submenu(menu, "连接与诊断")
+        append_menu(connection, services, ID_SERVICE_STATUS, disabled=True)
+        append_menu(connection, "重连公网隧道", ID_RECONNECT)
+        append_menu(connection, "重启 MCP 服务", ID_RESTART_MCP)
+        append_menu(connection, "启动全部服务", ID_START_ALL)
+        append_menu(connection, "停止全部服务", ID_STOP_ALL)
+        append_menu(connection, "运行健康诊断", ID_DOCTOR)
+        append_menu(connection, "打开日志目录", ID_OPEN_LOGS)
+        append_menu(connection, "登录自启" if autostart_installed is not None else "登录自启（检测中）",
+                    ID_TOGGLE_AUTOSTART, checked=bool(autostart_installed), disabled=autostart_installed is None)
+        permissions = append_submenu(menu, "权限")
+        profile_menu = append_submenu(permissions, f"工具场景（{TOOL_PROFILE_LABELS[selected_profile]}）")
         for profile, command_id, label, _ in TOOL_PROFILES:
             append_menu(profile_menu, label, command_id, checked=profile == selected_profile)
-        win32gui.AppendMenu(menu, win32con.MF_POPUP, profile_menu, f"工具场景档位：当前 [{profile_label}]")
+        append_menu(permissions, "允许桌面无障碍操控 (UIA)", ID_TOGGLE_DESKTOP_CONTROL, checked=desktop_enabled)
+        append_menu(permissions, "桌面完成与报错通知", ID_TOGGLE_NOTIFICATIONS, checked=notifications_enabled)
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        append_menu(menu, "退出托盘", ID_EXIT)
     except Exception:
-        win32gui.DestroyMenu(profile_menu)
         win32gui.DestroyMenu(menu)
         raise
-    append_menu(menu, "允许桌面无障碍操控 (UIA)", ID_TOGGLE_DESKTOP_CONTROL, checked=desktop_enabled)
-    append_menu(menu, "", 0, separator=True)
-    append_menu(menu, "退出托盘管家", ID_EXIT)
     return menu
 
 
@@ -322,6 +341,32 @@ def safe_command_summary(job: dict[str, Any]) -> str:
     return command
 
 
+class ActivityRecords:
+    """Keep only the status needed for transitions, even when SSE includes large previews."""
+
+    def __init__(self) -> None:
+        self.active: dict[Any, str] = {}
+        self.finished: dict[Any, str] = {}
+
+    def update(self, key: Any, status: str) -> str | None:
+        old = self.active.pop(key, None) or self.finished.pop(key, None)
+        if status in ACTIVE_STATUSES:
+            self.active[key] = status
+        else:
+            self.finished[key] = status
+            if len(self.finished) > TERMINAL_LIMIT:
+                del self.finished[next(iter(self.finished))]
+        return old
+
+    @classmethod
+    def from_snapshot(cls, entries, id_field: str) -> ActivityRecords:
+        records = cls()
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get(id_field) is not None:
+                records.update(entry[id_field], entry.get("status", ""))
+        return records
+
+
 class TrayApp:
     def __init__(self, project: Path) -> None:
         self.project = project
@@ -330,28 +375,28 @@ class TrayApp:
         self.config = load_config(project)
         self.prefs = load_prefs(project)
         self.base_url = f"http://127.0.0.1:{self.config['monitor_port']}"
-        self.ports = (
-            int(self.config["identity_port"]),
-            int(self.config["mcp_port"]),
-            int(self.config["tunnel_metrics_port"]),
-            int(self.config["monitor_port"]),
-        )
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.stop_event = threading.Event()
-        self.notification_queue: queue.Queue[tuple[str, str, bool]] = queue.Queue()
+        self.autostart_refresh = threading.Event()
+        self.autostart_installed: bool | None = None
+        self.notification_queue: queue.Queue[tuple[str, str, bool]] = queue.Queue(maxsize=32)
         self.lock = threading.RLock()
-        self.items: dict[Any, dict[str, Any]] = {}
-        self.jobs: dict[Any, dict[str, Any]] = {}
+        self.items = ActivityRecords()
+        self.jobs = ActivityRecords()
         self.routing_mode = "auto"
         self.tool_profile = "all"
-        self.desktop_enabled = True
+        self.desktop_enabled = False
         self.dock_follow = False
         self.auto_companion = True
         self.dock_snap_pending = False
         self.last_dock_snap_at = float("-inf")
-        self.services_ready = False
+        self.health: dict[str, bool | None] = dict.fromkeys(("MCP", "HUD", "身份", "隧道"))
+        self.health_busy = False
         self.sse_connected = False
         self.current_status = "red"
+        self.summary = "正在检测本地工作台"
+        self.taskbar_created = win32gui.RegisterWindowMessage("TaskbarCreated")
+        self.icon_registered = False
         self.last_notification_at = 0.0
         self.last_hud_open_at = 0.0
         self.hwnd: int | None = None
@@ -365,49 +410,49 @@ class TrayApp:
             except pywintypes.error:
                 pass
 
-    def _is_running_locked(self) -> bool:
-        return any(item.get("status") == "running" for item in self.items.values()) or any(
-            job.get("status") == "running" for job in self.jobs.values()
-        )
-
     def _recompute_status(self) -> None:
         with self.lock:
-            running = self._is_running_locked()
-            ready = self.services_ready
-        status = "red" if not ready else "yellow" if running else "green"
-        if status != self.current_status:
-            self.current_status = status
-            self._post(WM_TRAY_UPDATE)
+            local = self.health["MCP"] and self.health["HUD"]
+            public = self.health["身份"] and self.health["隧道"]
+            busy = bool(self.items.active or self.jobs.active) if self.sse_connected else self.health_busy
+            if not local:
+                status, summary = "red", "本地工作台未就绪"
+            elif busy:
+                status, summary = "yellow", "任务运行中"
+                if not public:
+                    summary += " · 公网离线（本地可用）"
+            elif not public:
+                status, summary = "blue", "公网离线（本地可用）"
+            else:
+                status, summary = "green", "本地就绪"
+            if local and not self.sse_connected:
+                summary += " · 事件流重连中"
+            if (status, summary) == (self.current_status, self.summary) and self.icon_registered:
+                return
+            self.current_status, self.summary = status, summary
+        self._post(WM_TRAY_UPDATE)
 
     def _apply_icon(self) -> None:
         if not self.hwnd:
             return
-        new_icon = create_status_icon(self.current_status)
-        old_icon = self.hicon
-        self.hicon = new_icon
-        shell_notify(
-            NIM_MODIFY,
-            (self.hwnd, TRAY_ID, NIF_ICON, WM_TRAY, new_icon, "Gemini Local MCP"),
-        )
+        with self.lock:
+            status, tooltip = self.current_status, f"Gemini Local MCP · {self.summary}"
+        new_icon = create_status_icon(status)
+        try:
+            shell_notify(NIM_MODIFY if self.icon_registered else NIM_ADD,
+                         (self.hwnd, TRAY_ID, NIF_MESSAGE | NIF_ICON | NIF_TIP, WM_TRAY, new_icon, tooltip))
+        except pywintypes.error:
+            win32gui.DestroyIcon(new_icon)
+            self.icon_registered = False
+            return  # The next health poll retries if Explorer is still starting.
+        self.icon_registered = True
+        old_icon, self.hicon = self.hicon, new_icon
         if old_icon:
             win32gui.DestroyIcon(old_icon)
 
-    def _add_icon(self) -> None:
-        self.hicon = create_status_icon(self.current_status)
-        shell_notify(
-            NIM_ADD,
-            (
-                self.hwnd,
-                TRAY_ID,
-                NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                WM_TRAY,
-                self.hicon,
-                "Gemini Local MCP",
-            ),
-        )
-
     def _remove_icon(self) -> None:
-        if self.hwnd:
+        if self.hwnd and self.icon_registered:
+            self.icon_registered = False
             try:
                 shell_notify(NIM_DELETE, (self.hwnd, TRAY_ID, 0, WM_TRAY, 0, ""))
             except pywintypes.error:
@@ -423,7 +468,10 @@ class TrayApp:
                 if not self.prefs.get("notifications_enabled", True) or now - self.last_notification_at < 8.0:
                     return
                 self.last_notification_at = now
-        self.notification_queue.put((title, shorten(message, 240), is_error))
+        try:
+            self.notification_queue.put_nowait((title, shorten(message, 240), is_error))
+        except queue.Full:
+            return
         self._post(WM_TRAY_NOTIFY)
 
     def _drain_notifications(self) -> None:
@@ -433,20 +481,25 @@ class TrayApp:
             except queue.Empty:
                 return
             flags = NIIF_ERROR if is_error else NIIF_INFO
-            shell_notify(
-                NIM_MODIFY,
-                (
-                    self.hwnd,
-                    TRAY_ID,
-                    NIF_INFO,
-                    WM_TRAY,
-                    self.hicon or 0,
-                    "Gemini Local MCP",
-                    flags,
-                    message,
-                    title[:63],
-                ),
-            )
+            try:
+                shell_notify(
+                    NIM_MODIFY,
+                    (
+                        self.hwnd,
+                        TRAY_ID,
+                        NIF_INFO,
+                        WM_TRAY,
+                        self.hicon or 0,
+                        "Gemini Local MCP",
+                        flags,
+                        message,
+                        title[:63],
+                    ),
+                )
+            except (pywintypes.error, OSError):
+                # Taskbar may be restarting; drop notification safely and allow icon re-registration.
+                self.icon_registered = False
+                return
 
     def _apply_settings(self, settings: Any) -> None:
         if not isinstance(settings, dict):
@@ -464,16 +517,9 @@ class TrayApp:
             settings = state.get("settings") or {}
             self._apply_settings(settings)
             self._apply_dock(state.get("dock"))
-            self.items = {
-                item.get("id"): item
-                for item in (state.get("items") or [])
-                if isinstance(item, dict) and item.get("id") is not None
-            }
-            self.jobs = {
-                job.get("job_id"): job
-                for job in (state.get("jobs") or [])
-                if isinstance(job, dict) and job.get("job_id") is not None
-            }
+            self.items = ActivityRecords.from_snapshot(state.get("items") or [], "id")
+            # The job snapshot is newest first, unlike the call history.
+            self.jobs = ActivityRecords.from_snapshot(reversed(state.get("jobs") or []), "job_id")
             routing = state.get("routing") or {}
             if routing.get("mode") in ("auto", "locked"):
                 self.routing_mode = routing["mode"]
@@ -492,9 +538,7 @@ class TrayApp:
         if item_id is None:
             return
         with self.lock:
-            previous = self.items.get(item_id)
-            old_status = previous.get("status") if previous else None
-            self.items[item_id] = item
+            old_status = self.items.update(item_id, item.get("status", ""))
         status = item.get("status")
         if status in ("done", "error"):
             if item.get("conv_id") == SYSTEM_VERIFY_CONV_ID:
@@ -517,9 +561,7 @@ class TrayApp:
         if job_id is None:
             return
         with self.lock:
-            previous = self.jobs.get(job_id)
-            old_status = previous.get("status") if previous else None
-            self.jobs[job_id] = job
+            old_status = self.jobs.update(job_id, job.get("status", ""))
         status = job.get("status")
         if old_status == "running" and status in ("completed", "failed"):
             summary = safe_command_summary(job)
@@ -550,9 +592,15 @@ class TrayApp:
         elif event_type == "job" and isinstance(event.get("job"), dict):
             self._handle_job(event["job"])
 
+    def _hud_get(self, path: str) -> urllib.request.Request:
+        token = (self.private / "hud.token").read_text(encoding="utf-8-sig").strip()
+        if not token:
+            raise ValueError("missing HUD token")
+        return urllib.request.Request(self.base_url + path, headers={"X-HUD-Token": token})
+
     def _fetch_state(self) -> dict[str, Any] | None:
         try:
-            with self.opener.open(self.base_url + "/api/state", timeout=2) as response:
+            with self.opener.open(self._hud_get("/api/state"), timeout=2) as response:
                 payload = json.loads(response.read().decode("utf-8"))
                 return payload if isinstance(payload, dict) else None
         except (OSError, ValueError):
@@ -562,10 +610,9 @@ class TrayApp:
         backoff = 1.0
         while not self.stop_event.is_set():
             try:
-                with self.opener.open(self.base_url + "/events", timeout=20) as response:
-                    with self.lock:
-                        self.sse_connected = True
-                    backoff = 1.0
+                with self.opener.open(self._hud_get("/events"), timeout=20) as response:
+                    if response.headers.get_content_type() != "text/event-stream":
+                        raise ValueError("unexpected HUD event content type")
                     while not self.stop_event.is_set():
                         line = response.readline()
                         if not line:
@@ -581,32 +628,48 @@ class TrayApp:
                             continue
                         if isinstance(event, dict):
                             self._handle_event(event)
+                            if event.get("type") == "state":
+                                with self.lock:
+                                    self.sse_connected = True
+                                backoff = 1.0
+                                self._recompute_status()
             except (OSError, ValueError, http.client.HTTPException):
                 pass
             finally:
                 with self.lock:
                     self.sse_connected = False
+                self._recompute_status()
             self.stop_event.wait(backoff)
             backoff = min(15.0, backoff * 2.0)
 
-    @staticmethod
-    def _port_open(port: int) -> bool:
+    def _probe_http(self, url: str, *, payload: bool = False) -> dict | None:
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.4):
-                return True
-        except OSError:
-            return False
+            with self.opener.open(url, timeout=2) as response:
+                if response.status != 200 or response.geturl() != url:
+                    return None
+                result = json.load(response) if payload else {}
+                return result if isinstance(result, dict) else None
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+
+    def _refresh_health(self) -> None:
+        hud = self._probe_http(self.base_url + "/api/health", payload=True) or {}
+        mcp = f"http://127.0.0.1:{self.config['mcp_port']}/.well-known/oauth-authorization-server"
+        identity = f"http://127.0.0.1:{self.config['identity_port']}/identity/realms/gemini/.well-known/openid-configuration"
+        tunnel = f"http://127.0.0.1:{self.config['tunnel_metrics_port']}/ready"
+        health = {"MCP": self._probe_http(mcp) is not None, "HUD": hud.get("ok") is True and hud.get("online") is True,
+                  "身份": self._probe_http(identity) is not None, "隧道": self._probe_http(tunnel) is not None}
+        with self.lock:
+            self.health = health
+            self.health_busy = bool(hud.get("active_calls") or hud.get("active_jobs"))
+            if not self.sse_connected:
+                self._apply_settings(hud)
+                self._apply_dock(hud.get("dock"))
+        self._recompute_status()
 
     def _health_loop(self) -> None:
         while not self.stop_event.is_set():
-            ready = all(self._port_open(port) for port in self.ports)
-            with self.lock:
-                self.services_ready = ready
-            self._recompute_status()
-            if not self.sse_connected and self._port_open(int(self.config["monitor_port"])):
-                state = self._fetch_state()
-                if state:
-                    self._apply_state(state)
+            self._refresh_health()
             self.stop_event.wait(10.0)
 
     def _post_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
@@ -747,7 +810,7 @@ class TrayApp:
             self._notify("无法切换对话分流", "请确认 MCP 与 HUD 已启动，且 HUD 令牌存在。", is_error=True)
 
     @staticmethod
-    def is_autostart_installed() -> bool:
+    def is_autostart_installed() -> bool | None:
         try:
             result = subprocess.run(
                 ["schtasks.exe", "/Query", "/TN", AUTOSTART_TASK],
@@ -755,19 +818,28 @@ class TrayApp:
                 stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 check=False,
+                timeout=4,
             )
             return result.returncode == 0
-        except OSError:
-            return False
+        except (OSError, subprocess.TimeoutExpired):
+            return None
 
-    def _run_manage(self, action: str, service: str | None = None, autostart_mode: str | None = None) -> None:
+    def _autostart_loop(self) -> None:
+        while not self.stop_event.is_set():
+            self.autostart_refresh.clear()
+            installed = self.is_autostart_installed()
+            with self.lock:
+                self.autostart_installed = installed
+            self.autostart_refresh.wait(60.0)
+
+    def _run_manage(self, action: str, service: str | None = None, autostart_mode: str | None = None) -> subprocess.Popen:
         powershell = shutil.which("powershell.exe") or "powershell.exe"
         arguments = [powershell, "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", str(self.manage), "-Action", action]
         if service:
             arguments.extend(["-Service", service])
         if autostart_mode:
             arguments.extend(["-AutostartMode", autostart_mode])
-        subprocess.Popen(
+        return subprocess.Popen(
             arguments,
             cwd=str(self.project),
             stdout=subprocess.DEVNULL,
@@ -800,18 +872,33 @@ class TrayApp:
         subprocess.Popen(["explorer.exe", str(self.private)], cwd=str(self.project))
 
     def _toggle_autostart(self) -> None:
-        mode = "uninstall" if self.is_autostart_installed() else "install"
-        self._run_manage("autostart", autostart_mode=mode)
+        with self.lock:
+            installed = self.autostart_installed
+            if installed is None:
+                return
+            self.autostart_installed = None
+        try:
+            mode = "uninstall" if installed else "install"
+            if self._run_manage("autostart", autostart_mode=mode).wait(timeout=30):
+                raise OSError("scheduled task update failed")
+        except (OSError, subprocess.TimeoutExpired):
+            self._notify("登录自启设置失败", "请运行健康诊断查看计划任务状态。", is_error=True)
+        finally:
+            self.autostart_refresh.set()
 
     def _dispatch(self, command_id: int) -> None:
         if command_id == ID_OPEN_HUD:
             self._open_hud()
+        elif command_id == ID_DOCK_SNAP:
+            threading.Thread(target=self._dock_snap, daemon=True).start()
         elif command_id in (ID_TOGGLE_DOCK_FOLLOW, ID_TOGGLE_AUTO_COMPANION):
             threading.Thread(target=self._toggle_dock, args=(command_id,), daemon=True).start()
         elif command_id == ID_TOGGLE_ROUTING:
             threading.Thread(target=self._toggle_routing, daemon=True).start()
         elif command_id == ID_RESTART_MCP:
             self._run_manage("restart", service="mcp")
+        elif command_id == ID_RECONNECT:
+            self._run_manage("restart", service="tunnel")
         elif command_id == ID_START_ALL:
             self._run_manage("start")
         elif command_id == ID_STOP_ALL:
@@ -835,14 +922,17 @@ class TrayApp:
 
     def _show_menu(self) -> None:
         with self.lock:
+            labels = {True: "就绪", False: "离线", None: "检测中"}
             menu = build_menu(
                 self.routing_mode,
                 bool(self.prefs.get("notifications_enabled", True)),
-                self.is_autostart_installed(),
+                self.autostart_installed,
                 self.tool_profile,
                 self.desktop_enabled,
                 self.dock_follow,
                 self.auto_companion,
+                self.summary,
+                " · ".join(f"{name} {labels[ready]}" for name, ready in self.health.items()),
             )
         try:
             x, y = win32gui.GetCursorPos()
@@ -862,6 +952,10 @@ class TrayApp:
             win32gui.DestroyMenu(menu)
 
     def wnd_proc(self, hwnd: int, message: int, wparam: int, lparam: int) -> int:
+        if message == self.taskbar_created:
+            self.icon_registered = False
+            self._apply_icon()
+            return 0
         if message == WM_TRAY:
             event = int(lparam)
             if event in (win32con.WM_LBUTTONUP, win32con.WM_LBUTTONDBLCLK):
@@ -901,7 +995,7 @@ class TrayApp:
         self.hwnd = win32gui.CreateWindowEx(
             0,
             WINDOW_CLASS,
-            "Gemini Local MCP Tray",
+            f"Gemini Local MCP Tray - {self.project}",
             0,
             0,
             0,
@@ -913,16 +1007,18 @@ class TrayApp:
             None,
         )
         try:
-            self._add_icon()
+            self._apply_icon()
             self.threads = [
                 threading.Thread(target=self._sse_loop, daemon=True),
                 threading.Thread(target=self._health_loop, daemon=True),
+                threading.Thread(target=self._autostart_loop, daemon=True),
             ]
             for thread in self.threads:
                 thread.start()
             win32gui.PumpMessages()
         finally:
             self.stop_event.set()
+            self.autostart_refresh.set()
             self._remove_icon()
             if self.hwnd and win32gui.IsWindow(self.hwnd):
                 win32gui.DestroyWindow(self.hwnd)
@@ -934,6 +1030,74 @@ class TrayApp:
                 pass
 
 
+def _check_native_menu() -> None:
+    def commands(menu):
+        return [win32gui.GetMenuItemID(menu, i) for i in range(win32gui.GetMenuItemCount(menu))]
+
+    def checked(menu, command):
+        return bool(win32gui.GetMenuState(menu, command, win32con.MF_BYCOMMAND) & win32con.MF_CHECKED)
+
+    get_label = ctypes.windll.user32.GetMenuStringW
+    get_label.argtypes = (wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int, wintypes.UINT)
+    for profile, enabled in (("coding", True), ("automation", False)):
+        menu = build_menu("auto", enabled, enabled, profile, enabled, enabled, not enabled, "本地就绪")
+        try:
+            top = commands(menu)
+            assert len(top) == 8 and top[:3] == [ID_OPEN_HUD, ID_TOGGLE_AUTO_COMPANION, ID_STATUS] and top[-1] == ID_EXIT
+            assert checked(menu, ID_TOGGLE_AUTO_COMPANION) != enabled
+            assert win32gui.GetMenuState(menu, ID_STATUS, win32con.MF_BYCOMMAND) & win32con.MF_GRAYED
+            for position, label in enumerate(("工作台", "连接与诊断", "权限"), start=3):
+                buf = ctypes.create_unicode_buffer(64)
+                get_label(menu, position, buf, len(buf), win32con.MF_BYPOSITION)
+                assert buf.value == label
+            workbench, connection, permissions = (win32gui.GetSubMenu(menu, i) for i in (3, 4, 5))
+            assert commands(workbench) == [ID_DOCK_SNAP, ID_TOGGLE_DOCK_FOLLOW, ID_TOGGLE_ROUTING]
+            assert checked(workbench, ID_TOGGLE_DOCK_FOLLOW) == enabled
+            assert commands(connection) == [ID_SERVICE_STATUS, ID_RECONNECT, ID_RESTART_MCP, ID_START_ALL,
+                                            ID_STOP_ALL, ID_DOCTOR, ID_OPEN_LOGS, ID_TOGGLE_AUTOSTART]
+            assert checked(connection, ID_TOGGLE_AUTOSTART) == enabled
+            assert commands(permissions)[1:] == [ID_TOGGLE_DESKTOP_CONTROL, ID_TOGGLE_NOTIFICATIONS]
+            assert checked(permissions, ID_TOGGLE_DESKTOP_CONTROL) == checked(permissions, ID_TOGGLE_NOTIFICATIONS) == enabled
+            profiles = win32gui.GetSubMenu(permissions, 0)
+            assert commands(profiles) == list(TOOL_PROFILE_IDS)
+            assert [p for cmd, p in TOOL_PROFILE_IDS.items() if checked(profiles, cmd)] == [profile]
+        finally:
+            win32gui.DestroyMenu(menu)
+
+
+def _check_tray_state(project: Path) -> None:
+    from unittest.mock import patch
+
+    app = TrayApp(project)
+    app.health = dict.fromkeys(app.health, True)
+    app.sse_connected = True
+    app._recompute_status()
+    assert (app.current_status, app.summary) == ("green", "本地就绪")
+    app.health["隧道"] = False
+    app._recompute_status()
+    assert (app.current_status, app.summary) == ("blue", "公网离线（本地可用）")
+    app._handle_upsert({"id": "active", "status": "running"})
+    app._handle_job({"job_id": "active", "status": "stopping"})
+    for key in range(TERMINAL_LIMIT + 20):
+        app._handle_upsert({"id": key, "status": "done"})
+        app._handle_job({"job_id": key, "status": "completed"})
+    assert app.current_status == "yellow" and "任务运行中" in app.summary
+    for records in (app.items, app.jobs):
+        assert set(records.active) == {"active"} and list(records.finished) == list(range(20, TERMINAL_LIMIT + 20))
+    assert 0xC000 <= app.taskbar_created == win32gui.RegisterWindowMessage("TaskbarCreated") <= 0xFFFF
+    with patch(__name__ + ".shell_notify") as notify:
+        app.hwnd = 1  # No shell icon or window is created during the test.
+        try:
+            app._apply_icon()
+            app._apply_icon()
+            app.wnd_proc(app.hwnd, app.taskbar_created, 0, 0)
+            assert [call.args[0] for call in notify.call_args_list] == [NIM_ADD, NIM_MODIFY, NIM_ADD]
+            flags, _, icon, tip = notify.call_args.args[1][2:]
+            assert flags & NIF_TIP and icon and app.summary in tip
+        finally:
+            app._remove_icon()
+
+
 def run_selftest(project: Path) -> int:
     config = load_config(project)
     prefs = load_prefs(project)
@@ -942,7 +1106,7 @@ def run_selftest(project: Path) -> int:
     handle, already_exists = acquire_mutex(project)
     try:
         print(f"[OK] mutex {mutex_name(project)} ({'held' if already_exists else 'acquired'})")
-        for status in ("green", "yellow", "red"):
+        for status in STATUS_COLORS:
             png = render_status_icon_png(status)
             if not png.startswith(PNG_SIGNATURE) or struct.unpack_from(">IIBB", png, 16) != (64, 64, 8, 6):
                 raise RuntimeError(f"invalid {status} RGBA PNG header")
@@ -951,76 +1115,36 @@ def run_selftest(project: Path) -> int:
             alphas = [raw[y * 257 + 1 + x * 4 + 3] for x, y in ((0, 0), (30, 30), (49, 49), (38, 49))]
             if kind != b"IDAT" or alphas != [0, 255, 255, 0]:
                 raise RuntimeError(f"incorrect transparency in {status} icon")
-            icon = create_status_icon(status)
-            if not icon:
-                raise RuntimeError(f"failed to create {status} icon")
-            win32gui.DestroyIcon(icon)
+            for size in (32, 48, 64):
+                icon = create_status_icon(status, size)
+                try:
+                    _, _, _, mask, color = win32gui.GetIconInfo(icon)
+                    try:
+                        bitmap = win32gui.GetObject(color)
+                        assert (bitmap.bmWidth, bitmap.bmHeight, bitmap.bmBitsPixel) == (size, size, 32)
+                    finally:
+                        win32gui.DeleteObject(color)
+                        win32gui.DeleteObject(mask)
+                finally:
+                    win32gui.DestroyIcon(icon)
         fallback_icon = _create_bitmap_icon("red", 32)
         if not fallback_icon:
             raise RuntimeError("failed to create the alpha bitmap fallback icon")
         win32gui.DestroyIcon(fallback_icon)
-        print("[OK] supersampled RGBA sparkle icons and monochrome-mask fallback")
-        for selected_profile, desktop_enabled, dock_follow in (("coding", False, True), ("automation", True, False)):
-            menu = build_menu(
-                "auto",
-                prefs["notifications_enabled"],
-                False,
-                selected_profile,
-                desktop_enabled,
-                dock_follow,
-                auto_companion=not dock_follow,
-            )
-            try:
-                count = win32gui.GetMenuItemCount(menu)
-                if count < 13:
-                    raise RuntimeError("tray menu is incomplete")
-                dock_commands = [win32gui.GetMenuItemID(menu, index) for index in range(3)]
-                if dock_commands != [ID_OPEN_HUD, ID_TOGGLE_DOCK_FOLLOW, ID_TOGGLE_AUTO_COMPANION]:
-                    raise RuntimeError("dock commands are missing below Open HUD")
-                dock_state = win32gui.GetMenuState(menu, ID_TOGGLE_DOCK_FOLLOW, win32con.MF_BYCOMMAND)
-                if bool(dock_state & win32con.MF_CHECKED) != dock_follow:
-                    raise RuntimeError("dock follow check state mismatch")
-                auto_state = win32gui.GetMenuState(menu, ID_TOGGLE_AUTO_COMPANION, win32con.MF_BYCOMMAND)
-                if bool(auto_state & win32con.MF_CHECKED) != (not dock_follow):
-                    raise RuntimeError("auto companion check state mismatch")
-                profile_menu = 0
-                desktop_item_found = False
-                for index in range(count):
-                    submenu = win32gui.GetSubMenu(menu, index)
-                    if submenu:
-                        profile_menu = submenu
-                        break
-                if not profile_menu:
-                    raise RuntimeError("tool profile submenu is missing")
-                if win32gui.GetMenuItemCount(profile_menu) != len(TOOL_PROFILES):
-                    raise RuntimeError("tool profile submenu is incomplete")
-                for index, (profile, command_id, label, _) in enumerate(TOOL_PROFILES):
-                    if win32gui.GetMenuItemID(profile_menu, index) != command_id:
-                        raise RuntimeError(f"tool profile command mismatch: {profile}")
-                    checked = bool(win32gui.GetMenuState(profile_menu, command_id, win32con.MF_BYCOMMAND) & win32con.MF_CHECKED)
-                    if checked != (profile == selected_profile):
-                        raise RuntimeError(f"tool profile check state mismatch: {profile}")
-                for index in range(count):
-                    if win32gui.GetMenuItemID(menu, index) == ID_TOGGLE_DESKTOP_CONTROL:
-                        desktop_item_found = True
-                        break
-                if not desktop_item_found:
-                    raise RuntimeError("desktop control menu item is missing")
-                desktop_state = win32gui.GetMenuState(menu, ID_TOGGLE_DESKTOP_CONTROL, win32con.MF_BYCOMMAND)
-                if bool(desktop_state & win32con.MF_CHECKED) != desktop_enabled:
-                    raise RuntimeError("desktop control check state mismatch")
-                print(f"[OK] native tray menu ({count} items, profile submenu, UIA toggle, dock commands)")
-            finally:
-                win32gui.DestroyMenu(menu)
-        print("[OK] window class and message contract")
+        print("[OK] high-DPI 32/48/64 px RGBA icons and monochrome-mask fallback")
+        _check_native_menu()
+        print("[OK] native workbench, connections and permissions submenus")
+        _check_tray_state(project)
+        print("[OK] local/offline/busy states, bounded history and TaskbarCreated icon recovery")
         return 0
     finally:
         win32api.CloseHandle(handle)
 
 
-def stop_existing() -> int:
+def stop_existing(project: Path) -> int:
+    title = f"Gemini Local MCP Tray - {project}"
     try:
-        hwnd = win32gui.FindWindow(WINDOW_CLASS, None)
+        hwnd = win32gui.FindWindow(WINDOW_CLASS, title)
     except pywintypes.error:
         hwnd = 0
     if not hwnd:
@@ -1029,7 +1153,7 @@ def stop_existing() -> int:
     win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
     deadline = time.monotonic() + 2.5
     while time.monotonic() < deadline:
-        if not win32gui.FindWindow(WINDOW_CLASS, None):
+        if not win32gui.FindWindow(WINDOW_CLASS, title):
             print("Tray host stop signal sent.")
             return 0
         time.sleep(0.1)
@@ -1047,7 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest:
         return run_selftest(project)
     if args.stop:
-        return stop_existing()
+        return stop_existing(project)
 
     handle, already_exists = acquire_mutex(project)
     if already_exists:

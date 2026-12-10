@@ -3,22 +3,22 @@
 [![Release](https://img.shields.io/github/v/release/myklovenyzforever/gemini-local-mcp?label=Release)](https://github.com/myklovenyzforever/gemini-local-mcp/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6)](./README.en.md#supported-systems--clients)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](./requirements.txt)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-53%20%2F%2054%20(32%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-53%20%2F%2054%20(31%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](./LICENSE)
 
 [中文说明](./README.md) | [English README](./README.en.md) | [Changelog](./CHANGELOG.md) | [54-Tool Cheatsheet](./gemini-skill/TOOLS-CHEATSHEET.md)
 
 > **Disclaimer**: This is an independent, unofficial open-source project built on Google's publicly documented **Gemini Connected Apps Model Context Protocol (MCP)** and **OAuth 2.1** specifications. It is not affiliated with or endorsed by Google.
 
-Bring an **Antigravity Desktop-parity local Windows workbench** to **Google Gemini Desktop (`Gemini.exe`), Gemini Web, and Gemini Mobile** — featuring **zero-ban-risk automatic `3:1` dual-window magnetic companion docking whenever `Gemini.exe` opens (with a pinned `25%–80%` bounded ratio slider), a Google Gemini Material-3 styled IDE workbench (built-in File Explorer & Quick Editor, PowerShell Console, and 1-Click Prompt Context Composer), automatic Shadow Checkpoints & visual Side-by-Side Diff revert, a sandboxed Deliverable & high-fidelity Office PDF Live Preview drawer, zero-extra-dependency Word/Excel/16:9 PowerPoint `.pptx` generation, `ripgrep`-accelerated search & code intelligence, single-confirmation staged change plans & concurrent checks, a zero-Playwright native Edge/Chrome CDP browser agent, local `Codex` / `StepCode` multi-model subagents (with isolated `git worktree`), guarded Win32 UI Automation, dynamic tool profiles, and an auto-detected Origin / Aspen Plus scientific connector**, paired with an **Always-on-Top PiP step checklist and 32-bit transparent supersampled Sparkle System Tray assistant (`tray_host.py`)**.
+Bring an **Antigravity Desktop-parity local Windows workbench** to **Google Gemini Desktop (`Gemini.exe`), Gemini Web, and Gemini Mobile** — featuring **Win32 automatic `3:1` dual-window magnetic companion docking whenever `Gemini.exe` opens (with a pinned `25%–80%` bounded ratio slider and multi-monitor anchoring), an Antigravity (AGY) Obsidian-Graphite / Alabaster precision IDE workbench (built-in File Explorer & Quick Editor, PowerShell Console, and Per-Conversation Prompt Composer), automatic Shadow Checkpoints & visual Side-by-Side Diff revert, a sandboxed Deliverable & lock-free Office PDF Live Preview drawer, zero-extra-dependency Word/Excel/16:9 PowerPoint `.pptx` generation, `ripgrep`-accelerated streaming search & code intelligence, single-confirmation staged change plans & concurrent checks, a zero-Playwright native Edge/Chrome CDP browser agent with local SOCKS5 account isolation, local `Codex` / `StepCode` multi-model subagents (with hook-isolated `git worktree`), opt-in Win32 UI Automation, dynamic tool profiles, and an auto-detected Origin / Aspen Plus scientific connector**, paired with an **Always-on-Top PiP step checklist and 32-bit transparent supersampled Sparkle System Tray assistant (`tray_host.py`)**.
 
 ---
 
-## What's New in v2.1 — Seamless `3:1` Companion & Local IDE Workbench
+## What's New in v2.2 — Antigravity (AGY) UI Redesign, Deep Security Hardening & Full-Stack Stabilization
 
-- **Automatic `3:1` Magnetic Companion (`power_dock.py`)**: Pure OS Win32 window-frame geometry (`0%` CDP, `0%` DOM injection, `0%` synthetic input — 100% Google ToS & BotGuard safe). Opening official `Gemini.exe` automatically opens and snaps the workbench beside it at **`3:1` (`75%` Gemini : `25%` Workbench)** with DWM invisible-border & Per-Monitor DPI v2 compensation, synchronized minimize/restore/pair-focus, and a **pinned right-aligned `25%–80%` ratio slider**.
-- **Gemini Material-3 Redesign & Built-in Local IDE (`activity_monitor.py`)**: Cohesive Light (`#FFFFFF` / `#F0F4F9`) & Dark (`#131314` / `#1E1F20`) surfaces, monoline SVG icons, segmented pill views (**Feed · Files · Terminal · Inspector**), inline 512 KiB file editing with automatic Shadow Checkpoints, integrated PowerShell runner, and 1-click `@path` / `Lstart-Lend` Prompt Context Composer.
-- **32-Bit Transparent Supersampled Sparkle Tray Icon (`tray_host.py`)**: Crisp per-pixel RGBA alpha Gemini gradient 4-point sparkle with green/amber/red status jewel on both light and dark Windows 11 taskbars.
+- **Antigravity (AGY) Precision IDE Redesign (`hud_assets/`)**: Modular HTML/CSS/JS workbench styled in **AGY Obsidian-Graphite Dark** (`#0D0F14` / `#161A23`) and **AGY Alabaster Light** (`#F6F7FA` / `#FFFFFF`) with mounted top `--aura` glow, sharp `6px/8px` IDE radii, `JetBrains Mono` / `Cascadia Code` tabular metrics, keyed zero-jitter DOM reconciliation (`syncKeyed` + rAF), native DWM Dark/Light titlebar sync, immediate first-open Checkpoint Diff rendering, and self-healing SSE cookie refresh across MCP restarts.
+- **Deep Security, Handle & Worktree Isolation (`protected_windows.py`, `browser_policy.py`, `drive_files.py`, `power_subagents.py`)**: Local SOCKS5 browser policy proxy blocking protected account origins and control ports across redirects/iframes; UIA desktop control disabled by default with pre-UIA ownership filtering and protected-window screenshot masking; NTFS ancestor directory handle pinning (`FILE_READ_ATTRIBUTES | FILE_TRAVERSE`) + unified `open_checked()` reads + pre-replace state verification; empty `core.hooksPath` isolation for `worktree_code` subagents; and `32 MiB / 200 files` tree-snapshot memory budgets.
+- **Reliable Streaming, Previews & Decoupled Ops (`power_documents.py`, `power_artifacts.py`, `manage.ps1`, `service_logs.py`, `connected_app_oauth.py`)**: Non-stalling CSV/XLSX/PDF pagination cursors, lock-free single-flight Office previews with explicit `force` refresh, safe same-directory HTML asset inlining under strict CSP, decoupled 3-subsystem `manage.ps1` startup with Windows Job Object + lock-safe log rotation (`service_logs.py`), RFC 7009 `/revoke` compatibility, and **65 new specialized regression tests** (`verify_wave1.py`–`verify_wave5_frontend.py` + `verify_hud_ui.js`).
 
 ---
 
@@ -72,13 +72,15 @@ Bring an **Antigravity Desktop-parity local Windows workbench** to **Google Gemi
 
 ## 53 / 54 Full-Stack Local Tools Overview
 
+Registered totals (read-only hints in parentheses) are `all` 53 (31), `coding` 43 (26), `office_research` 31 (18), and `automation` 29 (19). On supported hosts `science_connector` adds one tool to the all and office profiles.
+
 | Category | Count | Tools |
 | :--- | :---: | :--- |
 | **Task Progress, Shadow Checkpoints & Change Plans** | 6 | `task_progress`, `checkpoint_inspect`, `checkpoint_revert`, `plan_changes`, `apply_change_plan`, `run_checks` |
 | **Code Search, Code Intelligence & Git (`readOnlyHint: true`)** | 12 | `list_directory`, `directory_tree`, `search_names`, `search_text` (`rg`-accelerated), `code_intel` (`definition` / `references` / `diagnostics`), `file_info`, `file_outline`, `read_text`, `read_files_batch`, `read_file_chunk`, `compare_files`, `git_status_diff` |
 | **Live Deliverables, Native Office/PDF/PPTX & Science** | 5 (+1 opt) | `artifact_inspect` (live HUD preview), `read_document` (`.docx`, `.xlsx`, `.csv`, `.tsv`, `.pptx`, `.pdf`), `write_document` (native `.docx`, `.xlsx`, and **16:9 `.pptx`**), `office_export` (COM -> `.pdf`), `query_sqlite`; plus auto-detected `science_connector` (Origin / Aspen Plus) |
 | **Native CDP Browser Agent & Multimodal Vision** | 6 | `browser_inspect` (`open_snapshot` / `console_network` / `screenshot`), `browser_act` (`click` / `type` / `press` / `select` / `scroll`), `view_image` (`crop_box` support), `capture_screen`, `read_clipboard`, `write_clipboard` |
-| **Multi-Model Subagents & Guarded Win32 UIA** | 4 | `subagent_dispatch` (`codex` / `stepcode` with `ask`, `review`, `worktree_code`, `apply_worktree`), `subagent_status`, `desktop_inspect`, `desktop_act` (with Tray/HUD kill-switch) |
+| **Multi-Model Subagents & Guarded Win32 UIA** | 4 | `subagent_dispatch` (`codex` / `stepcode` with `ask`, `review`, `worktree_code`, `review_worktree`, `apply_worktree`, `discard_worktree`), `subagent_status`, `desktop_inspect`, `desktop_act` (with Tray/HUD kill-switch) |
 | **Surgical Editing & Safe Archives** | 10 | `edit_text`, `apply_edits`, `write_text`, `write_file_chunk`, `create_directory`, `copy_path`, `move_path`, `recycle_path`, `inspect_archive`, `manage_archive` |
 | **Terminal, Background Jobs, Network & Memory** | 10 | `run_local_task`, `run_command`, `background_job_control`, `background_job_status`, `system_diagnostics`, `inspect_processes_ports`, `http_fetch`, `http_download`, `memory_read`, `memory_write` |
 
@@ -113,6 +115,8 @@ Manage the local stack (compatible with Windows PowerShell 5.1 and PowerShell 7)
 .\manage.ps1 autostart install   # Register Windows logon auto-start task (status / install / uninstall)
 .\manage.ps1 stop                # Gracefully stop all services and tray
 ```
+
+> **Security note**: Start with the default [`file-scope.example.json`](./file-scope.example.json) (`./pilot` only). `run_command` and `background_job_control` run under your Windows user account; `protected_mode` command pattern checks are a **best-effort anti-accident guardrail**, not an OS-level kernel sandbox. Never share or commit `.private/`.
 
 > **Tip**: Whenever server tools are added or updated, visit [Gemini Developer Mode](https://gemini.google.com/devmode) → **Tool schemas** → click **Sync schema**, and drag the unpacked [`gemini-skill`](./gemini-skill) folder directly into Gemini's **Skills** UI (do not zip it). See the [Chinese README](./README.md) for detailed Cloudflare Tunnel ingress rules, `.private/` credential setup, and Windows logon auto-start registration.
 

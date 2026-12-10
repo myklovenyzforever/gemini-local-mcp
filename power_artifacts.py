@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import html
 import json
@@ -12,10 +13,12 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal
+from urllib.parse import unquote, urlsplit
 
 from fastmcp.exceptions import ToolError
 
@@ -24,11 +27,18 @@ from drive_files import ScopedFiles
 from power_checkpoints import CURRENT_CALL_CONTEXT
 
 
+from artifact_renderers import latex_html, mermaid_html
+
+
 logger = logging.getLogger(__name__)
 
 CACHE_LIMIT_BYTES = 256 * 1024 * 1024
 CACHE_LIMIT_ITEMS = 80
 OFFICE_TIMEOUT_SEC = 45
+RAW_PREVIEW_LIMIT = 16 * 1024 * 1024
+TEXT_PREVIEW_LIMIT = 1024 * 1024
+HTML_INLINE_LIMIT = 2 * 1024 * 1024
+HTML_INLINE_ITEM_LIMIT = 512 * 1024
 
 _OFFICE_SUFFIXES = {".docx", ".xlsx", ".pptx"}
 _IMAGE_MIME = {
@@ -58,14 +68,18 @@ _PUBLIC_FIELDS = (
     "artifact_id", "path", "abs_path", "title", "kind", "version", "sha256", "bytes",
     "updated_at", "conv_id", "turn_index", "preview_url", "render_mode",
 )
-_SANDBOX_HEADERS = {
+_FRAME_POLICY = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; "
+    "connect-src 'none'; form-action 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*; "
+    "base-uri 'none'"
+)
+_STATIC_HEADERS = {
     "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": (
-        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
-        "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; "
-        "form-action 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*; "
-        "base-uri 'none'"
-    ),
+    "Content-Security-Policy": "sandbox; script-src 'none'; " + _FRAME_POLICY,
+}
+_HTML_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "sandbox allow-scripts; script-src 'unsafe-inline'; " + _FRAME_POLICY,
 }
 _PDF_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -81,12 +95,14 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
+def _read_preview_bytes(path: Path) -> bytes:
     with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+        if os.fstat(stream.fileno()).st_size > RAW_PREVIEW_LIMIT:
+            raise ToolError("The generated preview exceeds the raw preview size limit.")
+        data = stream.read(RAW_PREVIEW_LIMIT + 1)
+    if len(data) > RAW_PREVIEW_LIMIT:
+        raise ToolError("The generated preview exceeds the raw preview size limit.")
+    return data
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -300,6 +316,14 @@ th,td {{ padding:8px 10px; border:1px solid var(--line); text-align:left; vertic
 th {{ background:var(--code); }}
 .notice {{ margin-bottom:20px; padding:12px 14px; border:1px solid var(--line); border-left:4px solid var(--accent); border-radius:8px; color:var(--muted); }}
 .meta {{ color:var(--muted); font-size:.9rem; }}
+.diagram {{ overflow-x:auto; color:var(--text); }}
+.diagram svg {{ vertical-align:middle; font:14px system-ui,sans-serif; }}
+.diagram rect,.diagram polygon {{ fill:var(--code); stroke:var(--accent); }}
+.diagram text {{ fill:currentColor; }}
+.latex-document {{ white-space:pre-line; overflow-wrap:anywhere; }}
+math[display="block"] {{ margin:1em 0; overflow-x:auto; }}
+details {{ margin-top:1.4em; }}
+summary {{ cursor:pointer; color:var(--accent); }}
 .slide {{ margin:24px 0; padding:20px; border:1px solid var(--line); border-radius:12px; }}
 @media (max-width:640px) {{ main {{ margin:0; padding:20px; border:0; border-radius:0; }} }}
 </style>
@@ -307,6 +331,151 @@ th {{ background:var(--code); }}
 <body><main><h1>{title_html}</h1>{notice_html}{body}</main></body>
 </html>'''
     return document.encode("utf-8")
+
+
+_HTML_LINK_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
+_HTML_SCRIPT_RE = re.compile(
+    r"<script\b([^>]*\bsrc\s*=\s*)([\"'])(.*?)\2([^>]*)>\s*</script\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_IMAGE_RE = re.compile(
+    r"(<img\b[^>]*\bsrc\s*=\s*)([\"'])(.*?)\2([^>]*>)",
+    re.IGNORECASE | re.DOTALL,
+)
+_CSS_URL_RE = re.compile(r"url\(\s*([\"']?)(.*?)\1\s*\)", re.IGNORECASE | re.DOTALL)
+
+
+def _inject_html_preview_notice(document: str, warnings: list[str]) -> str:
+    if not warnings:
+        return document
+    items = "".join(f"<li>{html.escape(item)}</li>" for item in warnings)
+    notice = (
+        '<div class="agy-preview-notice" role="note" style="margin:16px;padding:12px 14px;'
+        'border:1px solid #cbd5e1;border-left:3px solid #2563eb;border-radius:8px;'
+        'background:#f8fafc;color:#334155;font:13px/1.6 system-ui,sans-serif">'
+        '<strong>预览资源提示</strong><div>部分资源未内联，严格 CSP 已阻止外链或越界访问。</div>'
+        f'<ul style="margin:8px 0 0;padding-left:20px">{items}</ul></div>'
+    )
+    if re.search(r"<body\b[^>]*>", document, re.IGNORECASE):
+        return re.sub(r"<body\b[^>]*>", lambda match: match.group(0) + notice, document, count=1, flags=re.IGNORECASE)
+    if re.search(r"</head\s*>", document, re.IGNORECASE):
+        return re.sub(r"</head\s*>", lambda match: notice + match.group(0), document, count=1, flags=re.IGNORECASE)
+    return notice + document
+
+
+def _inline_html_assets(files: ScopedFiles, source: Path, data: bytes) -> bytes:
+    text = data.decode("utf-8-sig", errors="replace")
+    remaining = HTML_INLINE_LIMIT
+    warnings: list[str] = []
+    warned: set[tuple[str, str]] = set()
+    changed = False
+
+    def warn(reference: str, reason: str) -> None:
+        key = (reference, reason)
+        if key not in warned:
+            warned.add(key)
+            warnings.append(f"{reference}：{reason}")
+
+    def read_asset(reference: str, suffixes: set[str]) -> tuple[bytes | None, str | None, str | None]:
+        nonlocal remaining
+        raw = html.unescape(reference.strip())
+        if not raw or raw.startswith(("#", "data:", "blob:")):
+            return None, None, None
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return None, None, "网址格式无效"
+        if parsed.scheme or parsed.netloc:
+            return None, None, "外部资源已被严格 CSP 阻止"
+        name = unquote(parsed.path)
+        if not name or name in {".", ".."} or name.startswith(("/", "\\")) or "/" in name or "\\" in name:
+            return None, None, "仅允许同目录相对资源，已阻止绝对路径或越界访问"
+        suffix = Path(name).suffix.casefold()
+        if suffix not in suffixes:
+            return None, None, None
+        if remaining <= 0:
+            return None, None, "内联资源总大小已达上限"
+        try:
+            asset = files.read_bounded(
+                source.parent / name, min(HTML_INLINE_ITEM_LIMIT, remaining),
+                "HTML 内联资源缺失、不可读或超过大小上限。",
+            )
+        except ToolError:
+            return None, None, "资源缺失、不可读或超过大小上限"
+        remaining -= len(asset)
+        return asset, _IMAGE_MIME.get(suffix), None
+
+    def inline_css(css: str) -> str:
+        nonlocal changed
+
+        def replace_url(match: re.Match) -> str:
+            nonlocal changed
+            reference = match.group(2)
+            asset, mime, reason = read_asset(reference, set(_IMAGE_MIME))
+            if reason:
+                warn(reference, reason)
+            if asset is None or mime is None:
+                return match.group(0)
+            changed = True
+            encoded = base64.b64encode(asset).decode("ascii")
+            return f'url("data:{mime};base64,{encoded}")'
+
+        return _CSS_URL_RE.sub(replace_url, css)
+
+    def replace_link(match: re.Match) -> str:
+        nonlocal changed
+        tag = match.group(0)
+        if not re.search(r"\brel\s*=\s*[\"'][^\"']*stylesheet", tag, re.IGNORECASE):
+            return tag
+        href = re.search(r"\bhref\s*=\s*([\"'])(.*?)\1", tag, re.IGNORECASE | re.DOTALL)
+        if not href:
+            return tag
+        reference = href.group(2)
+        asset, _, reason = read_asset(reference, {".css"})
+        if reason:
+            warn(reference, reason)
+        if asset is None:
+            return tag
+        css = inline_css(asset.decode("utf-8-sig", errors="replace"))
+        css = re.sub(r"</style", lambda _: r"<\/style", css, flags=re.IGNORECASE)
+        changed = True
+        return f'<style data-inline-source="{html.escape(reference, quote=True)}">{css}</style>'
+
+    def replace_script(match: re.Match) -> str:
+        nonlocal changed
+        reference = match.group(3)
+        asset, _, reason = read_asset(reference, {".js"})
+        if reason:
+            warn(reference, reason)
+        if asset is None:
+            return match.group(0)
+        script = asset.decode("utf-8-sig", errors="replace")
+        script = re.sub(r"</script", lambda _: r"<\/script", script, flags=re.IGNORECASE)
+        attrs = match.group(1) + match.group(4)
+        script_type = re.search(r"\btype\s*=\s*([\"'])(.*?)\1", attrs, re.IGNORECASE | re.DOTALL)
+        type_attr = f' type="{html.escape(script_type.group(2), quote=True)}"' if script_type else ""
+        changed = True
+        return f"<script{type_attr}>{script}</script>"
+
+    def replace_image(match: re.Match) -> str:
+        nonlocal changed
+        reference = match.group(3)
+        asset, mime, reason = read_asset(reference, set(_IMAGE_MIME))
+        if reason:
+            warn(reference, reason)
+        if asset is None or mime is None:
+            return match.group(0)
+        changed = True
+        encoded = base64.b64encode(asset).decode("ascii")
+        return match.group(1) + match.group(2) + f"data:{mime};base64,{encoded}" + match.group(2) + match.group(4)
+
+    text = _HTML_LINK_RE.sub(replace_link, text)
+    text = _HTML_SCRIPT_RE.sub(replace_script, text)
+    text = _HTML_IMAGE_RE.sub(replace_image, text)
+    if warnings:
+        changed = True
+        text = _inject_html_preview_notice(text, warnings)
+    return text.encode("utf-8") if changed else data
 
 
 def _markdown_inline(value: str) -> str:
@@ -390,9 +559,12 @@ def _wrapped_text_preview(title: str, kind: str, data: bytes) -> bytes:
     text = data.decode("utf-8-sig", errors="replace")
     if kind == "markdown":
         body = _markdown_html(text)
+    elif kind in ("mermaid", "latex"):
+        rendered = mermaid_html(text) if kind == "mermaid" else latex_html(text)
+        body = (rendered or '<p class="notice">此图的语法暂无静态视图，可展开源码。</p>')
+        body += f'<details><summary>查看源码</summary><pre>{html.escape(text)}</pre></details>'
     else:
-        label = {"mermaid": "Mermaid source", "latex": "LaTeX source", "text": "Text"}.get(kind, kind)
-        body = f'<p class="meta">{label}</p><pre>{html.escape(text)}</pre>'
+        body = f'<pre>{html.escape(text)}</pre>'
     return _html_document(title, body)
 
 
@@ -485,7 +657,8 @@ class ArtifactRegistry:
         self.files = files
         self.on_event = on_event
         self._lock = threading.RLock()
-        self._render_lock = threading.Lock()
+        self._renders: dict[tuple[str, int], Future] = {}
+        self._office_slots = threading.BoundedSemaphore(2)
         self._items: dict[str, dict] = {}
         self._memory_cache: dict[str, tuple[bytes, int]] = {}
         if self.root is not None:
@@ -623,18 +796,20 @@ class ArtifactRegistry:
         except OSError:
             return False
 
-    def _read_cache_unlocked(self, item: dict) -> bytes:
+    def _read_cache(self, item: dict) -> bytes:
         cache_file = item.get("cache_file")
         if not cache_file:
             raise ToolError("The artifact preview cache is unavailable.")
         try:
             if self.cache_dir is None:
-                data, touched = self._memory_cache[cache_file]
-                self._memory_cache[cache_file] = (data, time.time_ns())
-                item["cache_mtime_ns"] = self._memory_cache[cache_file][1]
+                with self._lock:
+                    data, _ = self._memory_cache[cache_file]
+                    self._memory_cache[cache_file] = (data, time.time_ns())
+                if len(data) > RAW_PREVIEW_LIMIT:
+                    raise ToolError("The cached preview exceeds the raw preview size limit.")
                 return data
             cache_path = self.cache_dir / cache_file
-            data = cache_path.read_bytes()
+            data = _read_preview_bytes(cache_path)
             now = time.time_ns()
             os.utime(cache_path, ns=(now, now))
             item["cache_mtime_ns"] = now
@@ -642,9 +817,7 @@ class ArtifactRegistry:
         except (OSError, KeyError):
             raise ToolError("The artifact preview cache is unavailable.") from None
 
-    def _store_cache_unlocked(self, item: dict, data: bytes, mime: str) -> None:
-        if len(data) > CACHE_LIMIT_BYTES:
-            raise ToolError("The generated preview exceeds the 256 MiB cache limit.")
+    def _store_cache_unlocked(self, item: dict, data: bytes, mime: str, staged: Path | None) -> None:
         self._clear_cache_unlocked(item)
         extension = ".pdf" if mime == "application/pdf" else ".html"
         cache_file = f"{item['artifact_id']}_v{item['version']}{extension}"
@@ -654,7 +827,7 @@ class ArtifactRegistry:
         else:
             cache_path = self.cache_dir / cache_file
             try:
-                _atomic_write(cache_path, data)
+                os.replace(staged, cache_path)
                 touched = cache_path.stat().st_mtime_ns
             except OSError as exc:
                 raise ToolError(f"Could not cache the artifact preview: {exc}") from None
@@ -693,7 +866,7 @@ class ArtifactRegistry:
             entries.append({"name": cache_file, "size": info.st_size, "mtime": info.st_mtime_ns, "item": item})
         if self.cache_dir is not None:
             for cache_path in self.cache_dir.iterdir():
-                if cache_path.name in referenced or not cache_path.is_file():
+                if cache_path.name.startswith(".") or cache_path.name in referenced or not cache_path.is_file():
                     continue
                 try:
                     info = cache_path.stat()
@@ -738,13 +911,22 @@ class ArtifactRegistry:
         if turn_index is None:
             turn_index = context.get("turn_index")
         try:
-            sha256 = _sha256_file(source)
-            size = source.stat().st_size
+            with self.files.open_checked(source) as stream:
+                size = os.fstat(stream.fileno()).st_size
+                sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         except OSError as exc:
             raise ToolError(f"Could not read the artifact: {exc}") from None
         key = _path_key(source)
         with self._lock:
             previous = self._items.get(key)
+            if (previous and previous["sha256"] == sha256
+                    and (kind == "auto" or detected_kind == previous["kind"])):
+                metadata = {k: v for k, v in (("title", title.strip()), ("conv_id", conv_id),
+                                               ("turn_index", turn_index)) if v is not None and v != ""}
+                if any(previous[k] != v for k, v in metadata.items()):
+                    previous.update(metadata, updated_at=_utc_now())
+                    self._write_index_unlocked()
+                return self._public_item_unlocked(previous)
             version = int(previous["version"]) + 1 if previous is not None else 1
             artifact_id = previous["artifact_id"] if previous is not None else secrets.token_hex(16)
             capability = secrets.token_urlsafe(32)
@@ -790,59 +972,84 @@ class ArtifactRegistry:
                 return item
         raise ToolError("The artifact ID is unknown or has expired.")
 
-    def _verified_source(self, item: dict) -> Path:
+    def _source(self, item: dict) -> Path:
         try:
             source = self.files.file_path(item["abs_path"])
         except ToolError:
             raise ToolError("The artifact source is no longer available in the authorized scope.") from None
         if _path_key(source) != _path_key(Path(item["abs_path"])):
             raise ToolError("The artifact source path changed unexpectedly.")
-        try:
-            if _sha256_file(source) != item["sha256"] or source.stat().st_size != item["bytes"]:
-                raise ToolError("The artifact source has changed; register it again by path.")
-        except OSError as exc:
-            raise ToolError(f"Could not read the artifact source: {exc}") from None
         return source
 
-    def _render_office(self, item: dict) -> None:
-        source = self._verified_source(item)
+    def _render_office(self, item: dict) -> dict:
+        source = self._source(item)
         try:
             with _workspace() as temporary:
                 copy_path = temporary / f"source{source.suffix.casefold()}"
-                _copy_readonly(source, copy_path)
-                if _sha256_file(copy_path) != item["sha256"]:
-                    raise ToolError("The artifact source changed while it was being copied.")
+                with copy_path.open("xb") as output:
+                    self.files._copy_checked(source, output, item["bytes"], item["sha256"])
+                copy_path.chmod(stat.S_IREAD)
                 output_path = temporary / "preview.pdf"
                 try:
                     _run_office_worker(copy_path, output_path, OFFICE_TIMEOUT_SEC)
-                    data = output_path.read_bytes()
+                    data = _read_preview_bytes(output_path)
                     mime = "application/pdf"
                 except ToolError:
                     logger.warning("Office PDF export failed; using an offline structural preview")
                     data = _office_fallback_html(copy_path, item["title"])
                     mime = "text/html; charset=utf-8"
-                with self._lock:
-                    current = self._items.get(_path_key(source))
-                    if current is not item or current["version"] != item["version"]:
-                        raise ToolError("The artifact was updated while its preview was rendering; retry.")
-                    self._store_cache_unlocked(current, data, mime)
+                if len(data) > min(RAW_PREVIEW_LIMIT, CACHE_LIMIT_BYTES):
+                    raise ToolError("The generated preview exceeds the preview size limit.")
+                staged = None
+                try:
+                    if self.cache_dir is not None:
+                        with tempfile.NamedTemporaryFile(dir=self.cache_dir, prefix=".render-", delete=False) as stream:
+                            staged = Path(stream.name)
+                            stream.write(data)
+                    with self._lock:
+                        current = self._find_unlocked(item["artifact_id"])
+                        if current["version"] != item["version"]:
+                            raise ToolError("The artifact was updated while its preview was rendering; retry.")
+                        self._store_cache_unlocked(current, data, mime, staged)
+                        return dict(current)
+                finally:
+                    if staged is not None:
+                        staged.unlink(missing_ok=True)
         except ToolError:
             raise
         except OSError as exc:
             raise ToolError(f"Could not prepare the Office preview: {exc}") from None
 
-    def _prepare_office(self, artifact_id: str, version: int) -> dict:
-        with self._render_lock:
+    def _prepare_office(self, artifact_id: str, version: int, *, force: bool = False) -> dict:
+        key = (artifact_id, version)
+        with self._lock:
+            current = self._find_unlocked(artifact_id)
+            if current["version"] != version:
+                raise ToolError("The artifact changed while its preview was being prepared; retry.")
+            pending = self._renders.get(key)
+            if force and pending is None:
+                self._clear_cache_unlocked(current)
+                self._write_index_unlocked()
+            item = dict(current)
+            if not force and self._has_cache_unlocked(item):
+                return item
+            owner = pending is None
+            if owner:
+                pending = self._renders[key] = Future()
+        if not owner:
+            return pending.result()
+        try:
+            with self._office_slots:
+                ready = self._render_office(item)
+            pending.set_result(ready)
+            self._emit("artifact_ready", self._public_item_unlocked(ready))
+            return ready
+        except BaseException as error:
+            pending.set_exception(error)
+            raise
+        finally:
             with self._lock:
-                item = self._find_unlocked(artifact_id)
-                if item["version"] != version:
-                    raise ToolError("The artifact changed while its preview was being prepared; retry.")
-                if not self._has_cache_unlocked(item):
-                    self._render_office(item)
-                current = self._find_unlocked(artifact_id)
-                if current["version"] != version or not self._has_cache_unlocked(current):
-                    raise ToolError("The artifact preview is unavailable; retry.")
-                return dict(current)
+                self._renders.pop(key, None)
 
     def inspect(
         self,
@@ -850,9 +1057,12 @@ class ArtifactRegistry:
         path: str | None = None,
         artifact_id: str | None = None,
         title: str = "",
+        *, focus: bool = True, force: bool = False,
     ) -> dict:
         if action == "list":
             artifacts = self.snapshot()
+            for item in artifacts:
+                item.pop("preview_url")
             return {"artifacts": artifacts, "count": len(artifacts)}
         if action != "preview":
             raise ToolError("Choose list or preview.")
@@ -867,15 +1077,23 @@ class ArtifactRegistry:
         else:
             raise ToolError("Provide an authorized path or an artifact ID.")
         with self._lock:
-            item = self._find_unlocked(artifact_id)
-            kind = item["kind"]
-        if kind == "office":
-            item = self._prepare_office(artifact_id, version)
-        else:
-            self._verified_source(item)
-        public = self._public_item_unlocked(item)
-        self._emit("artifact_focus", public)
-        return public
+            item = dict(self._find_unlocked(artifact_id))
+        if item["version"] != version:
+            raise ToolError("The artifact changed; request its current preview.")
+        if item["kind"] != "office":
+            self._raw_bytes(item)
+        if focus:
+            self._emit("artifact_focus", self._public_item_unlocked(item))
+        if item["kind"] == "office":
+            item = self._prepare_office(artifact_id, version, force=force)
+        return self._public_item_unlocked(item)
+
+    def _raw_bytes(self, item: dict) -> bytes:
+        limit = TEXT_PREVIEW_LIMIT if item["kind"] in {"markdown", "text", "latex", "mermaid"} else RAW_PREVIEW_LIMIT
+        data = self.files.read_bounded(self._source(item), limit, "The artifact exceeds the raw preview size limit.")
+        if len(data) != item["bytes"] or _sha256_bytes(data) != item["sha256"]:
+            raise ToolError("The artifact source has changed; register it again by path.")
+        return data
 
     def resolve_raw_preview(self, artifact_id: str, capability: str) -> tuple[bytes, str, dict[str, str]]:
         with self._lock:
@@ -893,28 +1111,28 @@ class ArtifactRegistry:
             kind = item["kind"]
         if kind == "office":
             item = self._prepare_office(artifact_id, version)
-            data = self._read_cache_unlocked(item)
+            data = self._read_cache(item)
             if item["render_mode"] == "html_fallback":
-                return data, "text/html; charset=utf-8", dict(_SANDBOX_HEADERS)
+                return data, "text/html; charset=utf-8", dict(_STATIC_HEADERS)
             return data, "application/pdf", dict(_PDF_HEADERS)
-        source = self._verified_source(item)
         try:
-            if kind in {"pdf", "image", "svg", "html"}:
-                data = source.read_bytes()
-            else:
-                data = _wrapped_text_preview(item["title"], kind, source.read_bytes())
+            data = self._raw_bytes(item)
+            if kind == "html":
+                data = _inline_html_assets(self.files, self._source(item), data)
+            elif kind not in {"pdf", "image", "svg"}:
+                data = _wrapped_text_preview(item["title"], kind, data)
         except OSError as exc:
             raise ToolError(f"Could not read the artifact preview: {exc}") from None
         if kind == "pdf":
             return data, "application/pdf", dict(_PDF_HEADERS)
         if kind == "image":
-            mime = _IMAGE_MIME.get(source.suffix.casefold())
+            mime = _IMAGE_MIME.get(Path(item["abs_path"]).suffix.casefold())
             if mime is None:
                 raise ToolError("The image format does not have a supported preview MIME type.")
             return data, mime, dict(_PDF_HEADERS)
         if kind == "svg":
-            return data, "image/svg+xml", dict(_SANDBOX_HEADERS)
-        return data, "text/html; charset=utf-8", dict(_SANDBOX_HEADERS)
+            return data, "image/svg+xml", dict(_STATIC_HEADERS)
+        return data, "text/html; charset=utf-8", dict(_HTML_HEADERS if kind == "html" else _STATIC_HEADERS)
 
 
 def office_export(
@@ -949,9 +1167,11 @@ def office_export(
             if len(data) < 5 or data[:5] != b"%PDF-":
                 raise ToolError("Office PDF export did not produce a valid PDF.")
             digest = _sha256_bytes(data)
-            with files.staged_file(destination_path, overwrite=overwrite) as (_, stream):
+            checkpoint = {}
+            with files.staged_file(destination_path, overwrite=overwrite, checkpoint=checkpoint) as (_, stream):
                 stream.write(data)
             return {
+                "checkpoint": checkpoint,
                 "path": files.display_path(destination),
                 "bytes_written": len(data),
                 "sha256": digest,

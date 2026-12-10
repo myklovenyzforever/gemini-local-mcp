@@ -76,11 +76,50 @@ def next_url(current_url, response):
     return urljoin(current_url, response.headers["location"])
 
 
+def resolve_test_directory(directory: Path | None) -> Path:
+    if directory is not None:
+        return directory.resolve(strict=True)
+
+    from fastmcp.exceptions import ToolError
+    from server import configured_scope, scoped_files
+
+    scope = configured_scope()
+    files = scoped_files(scope)
+    try:
+        pilot = files.resolve(str(BASE / "pilot"), allow_root=True)
+        files.checked_directory(pilot)
+    except (ToolError, OSError):
+        return files.resolve(str(scope.default_root), allow_root=True)
+    return pilot
+
+
+def verify_refresh_and_revocation(client, metadata, auth_form, refresh_token, resource_url, resource, headers):
+    token_url = metadata["token_endpoint"]
+    revoke_url = metadata["revocation_endpoint"]
+
+    def exchange(token):
+        return client.post(token_url, **auth_form({"grant_type": "refresh_token", "refresh_token": token, **resource}))
+
+    refreshed = exchange(refresh_token).raise_for_status().json()
+    assert refreshed.get("access_token"), "Refresh did not return an access token."
+    tools = client.post(resource_url, headers={**headers, "Authorization": f"Bearer {refreshed['access_token']}"},
+                        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}
+                        ).raise_for_status().json()["result"]["tools"]
+    assert any(tool["name"] == "read_text" for tool in tools), "Refreshed MCP tool discovery failed."
+
+    current_token = refreshed.get("refresh_token") or refresh_token
+    client.post(revoke_url, **auth_form({"token": current_token, "token_type_hint": "refresh_token"})).raise_for_status()
+    rejected = exchange(current_token)
+    assert rejected.status_code in (400, 401), f"Revoked refresh token returned HTTP {rejected.status_code}."
+
+
 def verify(client, client_auth="none", *, origin, registered=None, callback=CALLBACK, include_resource=True,
-           browser_handoff=False, test_directory=BASE / "pilot"):
+           browser_handoff=False, test_directory=None):
+    test_directory = resolve_test_directory(test_directory)
     resource_url = f"{origin}/mcp"
     metadata = client.get(f"{origin}/.well-known/oauth-authorization-server").raise_for_status().json()
     assert "S256" in metadata["code_challenge_methods_supported"]
+    assert metadata.get("revocation_endpoint"), "OAuth discovery did not advertise a revocation endpoint."
     headers = {"Accept": "application/json, text/event-stream", "X-MCP-System-Verify": "1"}
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "oauth-verification", "version": "1"},
@@ -180,18 +219,9 @@ def verify(client, client_auth="none", *, origin, registered=None, callback=CALL
         assert tool("run_local_task", {"task": "python_syntax", "path": tool_path})["stdout"] == "Syntax OK"
     finally:
         local_file.unlink(missing_ok=True)
-    refresh = client.post(metadata["token_endpoint"], **auth_form({
-        "grant_type": "refresh_token",
-        "refresh_token": token_response["refresh_token"], **resource,
-    })).raise_for_status().json()
-    assert refresh.get("access_token")
-
-    if metadata.get("revocation_endpoint"):
-        client.post(metadata["revocation_endpoint"], **auth_form({
-            "token": refresh.get("refresh_token", token_response["refresh_token"]),
-            "token_type_hint": "refresh_token",
-        })).raise_for_status()
-    print(f"OAuth {client_auth}: PKCE, refresh, {len(tool_names)} tools, and authenticated write/read/command passed.")
+    verify_refresh_and_revocation(client, metadata, auth_form, token_response["refresh_token"], resource_url, resource, headers)
+    print(f"OAuth {client_auth}: PKCE, {len(tool_names)} tools, authenticated write/read/command, "
+          "refreshed MCP access and revocation rejection passed.")
 
 
 if __name__ == "__main__":
@@ -202,8 +232,8 @@ if __name__ == "__main__":
     parser.add_argument("--client-auth", choices=("none", "client_secret_basic", "client_secret_post"), default="none")
     parser.add_argument("--mcp-port", type=int, help="Override the configured MCP port for loopback verification")
     parser.add_argument("--browser-handoff", action="store_true", help="Verify the browser OAuth handoff document")
-    parser.add_argument("--test-directory", type=Path, default=BASE / "pilot",
-                        help="A local test directory within the authorized file scope")
+    parser.add_argument("--test-directory", type=Path,
+                        help="Local test directory (defaults to pilot when authorized, otherwise the configured default root)")
     args = parser.parse_args()
     if args.proxy and not args.public:
         parser.error("--proxy requires --public")
@@ -223,4 +253,4 @@ if __name__ == "__main__":
         parser.error(str(error))
     with httpx2.Client(transport=transport, proxy=args.proxy, trust_env=False, follow_redirects=False, timeout=20) as client:
         verify(client, args.client_auth, origin=origin, browser_handoff=args.browser_handoff,
-               test_directory=args.test_directory.resolve(strict=True))
+               test_directory=args.test_directory)

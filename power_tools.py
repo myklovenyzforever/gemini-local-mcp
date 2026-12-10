@@ -1,16 +1,23 @@
 import asyncio
+import ctypes
 import json
 import os
+import stat
 import tempfile
 import threading
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+import pywintypes
+import win32con
+import win32file
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_http_headers
+from fastmcp.server.transforms import Transform
 
 import power_artifacts
 import power_browser
@@ -24,7 +31,7 @@ import power_plans
 import power_science
 import power_subagents
 import power_windows
-from drive_files import ScopedFiles
+from drive_files import FILE_READ_ATTRIBUTES, FILE_TRAVERSE, REPARSE, ScopedFiles, _handle_details, _io_path
 from power_jobs import BackgroundJobManager
 
 
@@ -59,8 +66,28 @@ _PROFILE_TOOLS = {
         "write_text", "create_directory", "browser_inspect", "browser_act", "desktop_inspect", "desktop_act",
         "capture_screen", "view_image", "read_clipboard", "write_clipboard", "run_command",
         "background_job_control", "background_job_status", "inspect_processes_ports", "http_fetch", "http_download",
+        "checkpoint_inspect", "checkpoint_revert",
     },
 }
+
+TOOL_ROUTING_TABLE = """| 任务或结果 | 工具与下一步 |
+| --- | --- |
+| 定位代码 | `search_text` → `code_intel` 查定义或引用 → `read_files_batch` 读命中行。 |
+| 修改与验证 | 单文件用 `edit_text`。跨文件用 `plan_changes` → 核对 diff → `apply_change_plan` → `run_checks`。 |
+| 审查与回滚 | 核对写入结果的 `checkpoint_id` 和 `recoverable`，用 `checkpoint_inspect` 审查，再对可恢复文件调用 `checkpoint_revert`。 |
+| 隔离编码 | `subagent_dispatch` 启动 worktree_code → `subagent_status` → review_worktree → apply_worktree 或 discard_worktree。 |
+| 科研办公 office_research | `read_document` 按 next_row / next_page 分页 → `write_document` → 按需 `office_export` → `artifact_inspect(action="preview")` 验收。 |
+| 网页与桌面 | 网页用 `browser_inspect` → `browser_act`，本机窗口用 `desktop_inspect` → `desktop_act`。 |
+| 当前档缺工具 | 先查当前工具列表，选同档可用工具。需要完整能力时提示切换对应 Profile 并刷新列表。 |
+| 计划过期 | 重跑 `plan_changes`，核对新的 diff、plan_id 和 expected_sha256 再应用。 |
+| SHA 冲突 | 重读当前原件并对比差异，用最新 SHA 重新预演或审查 worktree。 |
+| 检查失败 | 查看失败命令输出或 tool_statuses，修复后重跑该项，记录仍未通过或不可用的检查。 |
+| 预览降级 | Office 返回 html_fallback 时用 `read_document` 核对结构。需要版式验收时用 `office_export` 生成 PDF。 |"""
+
+
+async def tool_inventory_counts(mcp: FastMCP) -> dict[str, int]:
+    tools = await mcp.list_tools()
+    return {"tools": len(tools), "read_only": sum(1 for t in tools if t.annotations and t.annotations.read_only_hint)}
 
 
 @dataclass
@@ -97,36 +124,57 @@ class PowerRuntime:
 
 
 class _AgentMemory:
+    _MAX_BYTES = 32 * 1024 * 1024
+
     def __init__(self, storage_dir: Path | None):
         self._lock = threading.Lock()
         self._notes: dict[str, dict] = {}
         self._directory = storage_dir.absolute() if storage_dir is not None else None
-        # The service chooses this directory. Tool arguments can only select note keys and tags.
-        self._storage = ScopedFiles(self._directory.parent) if self._directory is not None else None
 
-    def _path(self, *, create: bool = False) -> Path | None:
-        if self._storage is None:
-            return None
-        directory = self._storage.resolve_with_parents(str(self._directory))
-        if not directory.exists():
-            if not create:
-                return None
-            directory.mkdir()
-        self._storage.checked_directory(directory)
-        return self._storage.resolve_with_parents(str(directory / "agent-memory.json"))
+    @contextmanager
+    def _private_path(self, *, create: bool = False):
+        # Pin each directory without delete sharing until the read or replacement finishes.
+        with ExitStack() as pins:
+            for directory in (*reversed(self._directory.parents), self._directory):
+                folder = _io_path(directory)
+                if create and not os.path.lexists(folder):
+                    folder.mkdir(exist_ok=True)
+                try:
+                    handle = win32file.CreateFile(
+                        str(folder), FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+                        win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE, None, win32con.OPEN_EXISTING,
+                        win32con.FILE_FLAG_BACKUP_SEMANTICS | win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
+                    )
+                except pywintypes.error as exc:
+                    raise ctypes.WinError(exc.winerror) from None
+                pins.callback(handle.Close)
+                _, info = _handle_details(int(handle))
+                if info.attributes & REPARSE or not info.attributes & stat.FILE_ATTRIBUTE_DIRECTORY or info.links > 1:
+                    raise ToolError("Agent memory storage requires a plain directory.")
+            yield _io_path(self._directory / "agent-memory.json")
+
+    @staticmethod
+    def _file_info(path: Path) -> os.stat_result:
+        info = path.lstat()
+        if info.st_file_attributes & REPARSE or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ToolError("Agent memory requires a regular, single-link file.")
+        return info
 
     def _load(self) -> dict[str, dict]:
-        if self._storage is None:
+        if self._directory is None:
             return self._notes.copy()
-        path = self._path()
-        if path is None or not path.exists():
-            return {}
         try:
-            stored = self._storage.file_path(str(path))
-            with stored.open("rb") as stream:
-                source = stream.read(32 * 1024 * 1024 + 1)
-            if len(source) > 32 * 1024 * 1024:
-                raise ValueError("Memory file exceeds its size limit.")
+            with self._private_path() as path:
+                expected = self._file_info(path)
+                with path.open("rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if not os.path.samestat(expected, opened) or opened.st_nlink != 1:
+                        raise ToolError("The agent memory file changed while opening.")
+                    if opened.st_size > self._MAX_BYTES:
+                        raise ToolError("The agent-memory.json file exceeds the 32 MiB limit.")
+                    source = stream.read(self._MAX_BYTES + 1)
+            if len(source) > self._MAX_BYTES:
+                raise ToolError("The agent-memory.json file exceeds the 32 MiB limit.")
             notes = json.loads(source)
             if not isinstance(notes, dict) or any(
                 not isinstance(note, dict) or not isinstance(note.get("content"), str)
@@ -135,8 +183,30 @@ class _AgentMemory:
             ):
                 raise ValueError("Invalid memory note.")
             return notes
+        except FileNotFoundError:
+            return {}
         except (OSError, ValueError, RecursionError):
             raise ToolError("The agent-memory.json file could not be read.") from None
+
+    def _save(self, notes: dict[str, dict]) -> None:
+        data = json.dumps(notes, ensure_ascii=False, indent=2).encode("utf-8")
+        if len(data) > self._MAX_BYTES:
+            raise ToolError("The agent-memory.json file exceeds the 32 MiB limit.")
+        with self._private_path(create=True) as path:
+            fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".agent-memory-")
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    staged = os.fstat(stream.fileno())
+                if not os.path.samestat(staged, self._file_info(Path(temporary))):
+                    raise ToolError("The staged agent memory file changed before saving.")
+                with suppress(FileNotFoundError):
+                    self._file_info(path)
+                os.replace(temporary, path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
 
     def read(self, query: str | None, tag: str | None, key: str | None) -> dict:
         query = query.casefold() if query is not None else None
@@ -172,13 +242,11 @@ class _AgentMemory:
                 notes[key] = {"key": key, "content": content, "tags": labels,
                               "updated_at": datetime.now(timezone.utc).isoformat()}
 
-            if self._storage is None:
+            if self._directory is None:
                 self._notes = notes
             else:
                 try:
-                    destination = self._path(create=True)
-                    content_bytes = json.dumps(notes, ensure_ascii=False, indent=2).encode("utf-8")
-                    self._storage._atomic_write_bytes(destination, content_bytes, replace_existing=True)
+                    self._save(notes)
                 except (OSError, UnicodeError):
                     raise ToolError("The agent-memory.json file could not be saved.") from None
             return {"ok": True, "action": action, "key": key,
@@ -215,7 +283,7 @@ def register_power_tools(
     )
     browser = power_browser.BrowserManager(effective_storage, on_event=forward_event)
     desktop = power_desktop.DesktopAutomator(effective_storage, on_event=forward_event)
-    subagents = power_subagents.SubagentManager(effective_storage, files, on_event=forward_event)
+    subagents = power_subagents.SubagentManager(effective_storage, files, on_event=forward_event, checkpoints=checkpoints)
     memory = _AgentMemory(None if storage_dir is None else effective_storage)
     science_available = power_science.has_science_software()
 
@@ -237,23 +305,29 @@ def register_power_tools(
                 raise ToolError("hud-settings.json contains an invalid desktop_enabled value.")
             desktop.set_enabled(stored["desktop_enabled"])
 
-    def get_settings() -> dict[str, Any]:
-        return {
-            "tool_profile": current_profile,
-            "desktop_enabled": desktop.is_enabled(),
-            "science_available": bool(science_available.get("available")),
-        }
+    settings_lock = threading.RLock()
+    allowed_profiles = {name: _CORE_TOOLS | extra for name, extra in _PROFILE_TOOLS.items()}
+    if science_available.get("available"):
+        allowed_profiles["office_research"].add("science_connector")
 
-    def apply_tool_profile(profile: str) -> None:
-        if profile == "all":
-            mcp.disable(components={"tool"})
-            mcp.enable(components={"tool"})
-            return
-        allowed = set(_CORE_TOOLS) | set(_PROFILE_TOOLS[profile])
-        if profile == "office_research" and science_available.get("available") is True:
-            allowed.add("science_connector")
-        mcp.disable(components={"tool"})
-        mcp.enable(names=allowed, components={"tool"})
+    def get_settings() -> dict[str, Any]:
+        with settings_lock:
+            return {
+                "tool_profile": current_profile,
+                "desktop_enabled": desktop.is_enabled(),
+                "science_available": bool(science_available.get("available")),
+            }
+
+    class ProfileFilter(Transform):
+        async def list_tools(self, tools):
+            allowed = allowed_profiles.get(current_profile)
+            return tools if allowed is None else [tool for tool in tools if tool.name in allowed]
+
+        async def get_tool(self, name, call_next, *, version=None):
+            allowed = allowed_profiles.get(current_profile)
+            if allowed is None or name in allowed:
+                return await call_next(name, version=version)
+            return None
 
     def persist_settings(settings: dict[str, Any]) -> None:
         if settings_path is None:
@@ -288,17 +362,28 @@ def register_power_tools(
             raise ToolError(f"tool_profile must be one of: {', '.join(TOOL_PROFILES)}.")
         if "desktop_enabled" in updates and type(updates["desktop_enabled"]) is not bool:
             raise ToolError("desktop_enabled must be true or false.")
-        updated = get_settings()
-        if "tool_profile" in updates:
-            current_profile = updates["tool_profile"]
-            updated["tool_profile"] = current_profile
-        if "desktop_enabled" in updates:
-            desktop.set_enabled(updates["desktop_enabled"])
-            updated["desktop_enabled"] = updates["desktop_enabled"]
-        apply_tool_profile(current_profile)
-        persist_settings(updated)
-        forward_event("settings", {"settings": updated})
-        return updated
+        with settings_lock:
+            previous = get_settings()
+            updated = {**previous, **updates}
+            desktop_changed = updated["desktop_enabled"] != previous["desktop_enabled"]
+            if desktop_changed:
+                desktop.set_enabled(updated["desktop_enabled"])
+            try:
+                persist_settings(updated)
+            except Exception as error:
+                if desktop_changed:
+                    try:
+                        desktop.set_enabled(previous["desktop_enabled"])
+                    except Exception as rollback_error:
+                        error.add_note(
+                            f"Rollback of desktop_enabled also failed ({rollback_error}); "
+                            "disk settings may differ from live state."
+                        )
+                raise
+            # Both listing and dispatch see the same profile in one assignment.
+            current_profile = updated["tool_profile"]
+            forward_event("settings", {"settings": updated})
+            return updated
 
     def set_event_sink(callback: Callable[[str, Any], None] | None) -> None:
         nonlocal event_sink
@@ -314,12 +399,13 @@ def register_power_tools(
             with suppress(Exception):
                 artifacts.register_path(path)
 
-    def on_file_mutation(mutation: dict) -> None:
-        checkpoints.record_mutation(mutation)
+    def on_file_mutation(mutation: dict) -> dict | None:
+        checkpoint = checkpoints.record_mutation(mutation)
         for change in mutation.get("changes") or []:
             if not isinstance(change, dict) or change.get("status") not in {"created", "modified"}:
                 continue
             register_preview(change.get("abs_path"))
+        return checkpoint
 
     shutdown_lock = threading.Lock()
     closed = False
@@ -358,7 +444,7 @@ def register_power_tools(
     ) -> dict:
         """Read DOCX paragraphs, tables and comments, XLSX/CSV/TSV rows, PPTX slides and notes, or PDF text and metadata from an authorized path."""
         source = files.file_path(path)
-        result = power_documents.read_document(source, sheet, start_page, end_page, start_row, max_rows)
+        result = power_documents.read_document(source, sheet, start_page, end_page, start_row, max_rows, files=files)
         return {"path": files.display_path(source), **result}
 
     @mcp.tool(annotations=_DESTRUCTIVE)
@@ -532,12 +618,12 @@ def register_power_tools(
         return progress.update(focus=focus, steps=steps, conv_id=conv_id)
 
     @mcp.tool(annotations=_READ)
-    def artifact_inspect(
+    async def artifact_inspect(
         action: Literal["list", "preview"] = "list", path: str | None = None,
         artifact_id: str | None = None, title: str = "",
     ) -> dict:
         """List registered deliverables or focus a path or artifact for live preview."""
-        return artifacts.inspect(action, path, artifact_id, title)
+        return await asyncio.to_thread(artifacts.inspect, action, path, artifact_id, title)
 
     @mcp.tool(annotations=_WRITE)
     def office_export(
@@ -570,12 +656,12 @@ def register_power_tools(
 
     @mcp.tool(annotations={"destructiveHint": True, "openWorldHint": True})
     def subagent_dispatch(
-        action: Literal["start", "cancel", "apply_worktree"] = "start",
+        action: Literal["start", "cancel", "review_worktree", "apply_worktree", "discard_worktree"] = "start",
         agent: Literal["codex", "stepcode"] = "codex", prompt: str = "", cwd: str = "",
         mode: Literal["ask", "review", "worktree_code"] = "ask", subagent_id: str | None = None,
         files_context: list[str] | None = None, model: str | None = None, reasoning_effort: str | None = None,
     ) -> dict:
-        """Start, cancel, or apply an isolated local Codex or StepCode subagent."""
+        """Start or cancel a local subagent, or review, apply or discard its isolated worktree."""
         return subagents.dispatch(
             action, agent, prompt, cwd, mode, subagent_id, files_context, model, reasoning_effort,
         )
@@ -595,13 +681,19 @@ def register_power_tools(
         """Find definitions, references, or static diagnostics in authorized source code."""
         return power_code_intel.code_intel(files, action, path, symbol, line, repo_path)
 
+    def desktop_session() -> str:
+        headers = get_http_headers()
+        context = power_checkpoints.CURRENT_CALL_CONTEXT.get() or {}
+        return (headers.get("mcp-session-id") or headers.get("x-conversation-id")
+                or headers.get("x-gemini-conversation-id") or context.get("conv_id") or "local")
+
     @mcp.tool(annotations=_READ)
     def desktop_inspect(
         action: Literal["windows", "snapshot"] = "windows", window_title: str | None = None,
         hwnd: int | None = None, max_nodes: int = 150,
     ) -> dict:
         """List safe desktop windows or inspect a window's UI Automation controls."""
-        return desktop.inspect(action, window_title, hwnd, max_nodes)
+        return desktop.inspect(action, window_title, hwnd, max_nodes, session_id=desktop_session())
 
     @mcp.tool(annotations=_DESTRUCTIVE)
     def desktop_act(
@@ -611,7 +703,7 @@ def register_power_tools(
         text: str | None = None, keys: str | None = None,
     ) -> dict:
         """Invoke, click, fill, send keys to, or focus an authorized desktop control."""
-        return desktop.act(action, hwnd, window_title, ref, control_name, control_type, text, keys)
+        return desktop.act(action, hwnd, window_title, ref, control_name, control_type, text, keys, session_id=desktop_session())
 
     if science_available.get("available") is True:
         @mcp.tool(annotations=_WRITE)
@@ -647,33 +739,17 @@ def register_power_tools(
     @mcp.prompt
     def deep_code_review(repo_path: str = "") -> str:
         """Guide a thorough, evidence-based code review."""
-        return (
-            f"Review the repository at {repo_path or 'the default workspace'}. "
-            "Use task_progress to track the review, search_text and code_intel to map definitions and references, "
-            "then inspect relevant files. Report concrete correctness, security, regression, and test gaps with file/line evidence. "
-            "Use run_checks for focused validation and plan_changes before proposing multi-file fixes."
-        )
+        return f"Review {repo_path or 'the default workspace'}. Cite file/line evidence and validation results.\n{TOOL_ROUTING_TABLE}"
 
     @mcp.prompt
     def autonomous_bugfix(issue: str, repo_path: str = "") -> str:
         """Guide a controlled reproduce, plan, fix, and verify workflow."""
-        return (
-            f"Fix this issue in {repo_path or 'the default workspace'}: {issue}\n"
-            "Track steps with task_progress. Reproduce and locate code with search_text and code_intel. "
-            "Use plan_changes to preview the smallest multi-file fix, then apply_change_plan once with its expected_sha256. "
-            "Validate with run_checks; use browser_inspect/browser_act for UI bugs. "
-            "Use checkpoint_inspect/checkpoint_revert if rollback is needed, and summarize verified results."
-        )
+        return f"Fix {issue} in {repo_path or 'the default workspace'}. Verify the change and report checks.\n{TOOL_ROUTING_TABLE}"
 
     @mcp.prompt
     def deliverable_report(topic: str, output_path: str = "") -> str:
         """Guide creation and preview of a polished deliverable."""
-        return (
-            f"Create a deliverable about {topic} at {output_path or 'an appropriate authorized path'}. "
-            "Use task_progress for milestones. Create DOCX, XLSX, or PPTX with write_document and optionally office_export; "
-            "HTML, Markdown, SVG, and Mermaid files are also supported. "
-            "Use artifact_inspect(action='preview') to verify the final rendering, then report the path and validation outcome."
-        )
+        return f"Create a deliverable about {topic} at {output_path or 'an authorized path'}. Report its preview mode.\n{TOOL_ROUTING_TABLE}"
 
     runtime = PowerRuntime(
         jobs=jobs,
@@ -691,5 +767,5 @@ def register_power_tools(
         set_event_sink=set_event_sink,
         shutdown=shutdown,
     )
-    apply_tool_profile(current_profile)
+    mcp.add_transform(ProfileFilter())
     return runtime

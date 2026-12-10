@@ -19,6 +19,8 @@ import win32job
 
 from fastmcp.exceptions import ToolError
 
+from settings import check_protected_command
+
 
 ACTIVE_LIMIT = 15
 FINISHED_LIMIT = 30
@@ -35,9 +37,9 @@ POWERSHELL_UTF8 = (
 # The isolated launcher waits for assignment to the Windows job before it starts the shell.
 _JOB_LAUNCHER = (
     "import subprocess, sys\n"
-    "if sys.stdin.buffer.read(1) != b'1':\n"
+    "if sys.stdin.buffer.raw.read(1) != b'1':\n"
     "    sys.exit(1)\n"
-    "sys.exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL))\n"
+    "sys.exit(subprocess.call(sys.argv[1:], stdin=sys.stdin))\n"
 )
 
 
@@ -68,7 +70,7 @@ class _Job:
     change_timer: threading.Timer | None = None
 
 
-def launch_shell(command: str, cwd: Path, shell: str) -> tuple[subprocess.Popen, Any]:
+def launch_shell(command: str, cwd: Path, shell: str, *, pipe_input: bool = False) -> tuple[subprocess.Popen, Any]:
     handle = win32job.CreateJobObject(None, "")
     process = None
     try:
@@ -89,8 +91,11 @@ def launch_shell(command: str, cwd: Path, shell: str) -> tuple[subprocess.Popen,
             win32job.AssignProcessToJobObject(handle, member)
         finally:
             member.Close()
-        with process.stdin:
-            process.stdin.write(b"1")
+        process.stdin.write(b"1")
+        process.stdin.flush()
+        if not pipe_input:
+            process.stdin.close()
+            process.stdin = None
         return process, handle
     except BaseException:
         handle.Close()
@@ -143,6 +148,7 @@ class BackgroundJobManager:
     def start(self, command: str, cwd: Path, shell: str) -> dict:
         if not command.strip():
             raise ToolError("Provide a non-empty command to start a job.")
+        check_protected_command(command)
         with self._lock:
             if self._closed:
                 raise ToolError("The background job manager is shutting down.")

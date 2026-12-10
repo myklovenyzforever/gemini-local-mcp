@@ -4,6 +4,8 @@ param(
     [switch]$AllDrives,
     [switch]$BootstrapIdentity,
     [string]$OwnerUsername = 'owner',
+    [switch]$ResetScope,
+    [switch]$RotateIdentity,
     [switch]$Force
 )
 
@@ -45,6 +47,36 @@ $templatePath = Join-Path $PSScriptRoot 'keycloak-realm-gemini.template.json'
 $configExists = Test-Path -LiteralPath $configPath -PathType Leaf
 $identityExists = Test-Path -LiteralPath $identityPath -PathType Leaf
 $publicUrlSupplied = $PSBoundParameters.ContainsKey('PublicUrl')
+$targeted = $ResetScope -or $RotateIdentity
+$writeConfig = $publicUrlSupplied -and -not $targeted
+$writeScope = $ResetScope -or (-not $targeted -and ($Force -or $AllDrives -or -not (Test-Path -LiteralPath $scopePath)))
+$shouldBootstrapIdentity = $RotateIdentity -or (-not $targeted -and ($BootstrapIdentity -or $publicUrlSupplied))
+
+function Reset-FileScope {
+    if (Test-Path -LiteralPath $scopePath -PathType Leaf) {
+        Copy-Item -LiteralPath $scopePath -Destination ($scopePath + '.bak') -Force
+        Write-Output 'Backed up file-scope.json to file-scope.json.bak.'
+    }
+    $scopeTemplate = if ($AllDrives) { 'file-scope.all-drives.example.json' } else { 'file-scope.example.json' }
+    Copy-Item -LiteralPath (Join-Path $project $scopeTemplate) -Destination $scopePath -Force
+    Write-Output "Created file-scope.json from $scopeTemplate."
+}
+
+if ($Force) {
+    $targets = @(
+        if ($writeConfig) { 'config.json (public_url)' }
+        if ($writeScope) { 'file-scope.json and file-scope.json.bak' }
+        if ($shouldBootstrapIdentity) {
+            '.private\identity-client.json, owner-login.txt, gemini-realm.json and bundled Keycloak data\import\gemini-realm.json (if installed)'
+        }
+    )
+    Write-Output ("-Force overwrite scope: " + ($targets -join '; '))
+}
+
+if ($ResetScope -and -not $RotateIdentity) {
+    Reset-FileScope
+    return
+}
 $config = Get-ProjectConfig $project
 
 if (-not $publicUrlSupplied) {
@@ -66,10 +98,9 @@ if (-not $publicUrlSupplied) {
     if (-not (Test-PublicOrigin $PublicUrl)) {
         throw 'Enter an HTTPS origin hostname without a path or port.'
     }
-    $config.public_url = $PublicUrl
-    $json = $config | ConvertTo-Json -Depth 20
-    Write-Utf8NoBom $configPath ($json + [Environment]::NewLine)
-    Write-Output 'Saved config.json.'
+    if ($RotateIdentity -and $configExists -and $PublicUrl -ne $config.public_url) {
+        throw 'Use the configured public URL for -RotateIdentity. To change the origin, run init-config.ps1 -PublicUrl first.'
+    }
 }
 
 $OwnerUsername = $OwnerUsername.Trim()
@@ -77,18 +108,13 @@ if (-not $OwnerUsername -or $OwnerUsername.Length -gt 128 -or $OwnerUsername -ma
     throw 'OwnerUsername must be a non-empty single-line value of at most 128 characters.'
 }
 
-if ($AllDrives -or $Force -or -not (Test-Path -LiteralPath $scopePath -PathType Leaf)) {
-    if (Test-Path -LiteralPath $scopePath -PathType Leaf) {
-        Copy-Item -LiteralPath $scopePath -Destination ($scopePath + '.bak') -Force
-        Write-Output 'Backed up file-scope.json to file-scope.json.bak.'
-    }
-    $scopeTemplate = if ($AllDrives) { 'file-scope.all-drives.example.json' } else { 'file-scope.example.json' }
-    Copy-Item -LiteralPath (Join-Path $project $scopeTemplate) -Destination $scopePath -Force
-    Write-Output "Created file-scope.json from $scopeTemplate."
+if ($writeConfig) {
+    $config.public_url = $PublicUrl
+    Write-Utf8NoBom $configPath (($config | ConvertTo-Json -Depth 20) + [Environment]::NewLine)
+    Write-Output 'Saved config.json.'
 }
+if ($writeScope) { Reset-FileScope }
 
-New-Item -ItemType Directory -Path $private -Force | Out-Null
-$shouldBootstrapIdentity = $BootstrapIdentity -or $publicUrlSupplied
 if (-not $shouldBootstrapIdentity) {
     Write-Output 'Identity files were left unchanged. Use -BootstrapIdentity to create or update them.'
     Write-Output 'For the tunnel service, place cloudflared.exe in bin\ and save the token in .private\tunnel.token.'
@@ -96,8 +122,9 @@ if (-not $shouldBootstrapIdentity) {
     return
 }
 
+$resetCredentials = $RotateIdentity -or $Force -or -not $identityExists
 $existingClient = $null
-if ($identityExists) {
+if (-not $resetCredentials) {
     $existingClient = Get-Content -Raw -Encoding UTF8 -LiteralPath $identityPath | ConvertFrom-Json
     if ($existingClient -isnot [pscustomobject]) { throw 'identity-client.json must contain a JSON object.' }
 }
@@ -109,8 +136,11 @@ if (Test-Path -LiteralPath $realmPath -PathType Leaf) {
         $existingUser = @($existingRealm.users)[0]
         $existingCredential = @($existingUser.credentials)[0]
         $existingPassword = [string]$existingCredential.value
+        if ($RotateIdentity -and -not $PSBoundParameters.ContainsKey('OwnerUsername') -and $existingUser.username) {
+            $OwnerUsername = [string]$existingUser.username
+        }
     } catch {
-        if (-not $Force) { throw 'The existing realm file is invalid. Re-run with -Force to regenerate identity credentials.' }
+        if (-not $resetCredentials) { throw 'The existing realm file is invalid. Use -RotateIdentity to regenerate identity credentials.' }
     }
 } elseif (Test-Path -LiteralPath $ownerLoginPath -PathType Leaf) {
     $loginText = Get-Content -Raw -Encoding UTF8 -LiteralPath $ownerLoginPath
@@ -118,13 +148,12 @@ if (Test-Path -LiteralPath $realmPath -PathType Leaf) {
     if ($passwordMatch.Success) { $existingPassword = $passwordMatch.Groups[1].Value }
 }
 
-$resetCredentials = $Force -or -not $identityExists
 $clientSecret = if ($resetCredentials) { New-RandomBase64Url 32 } else { [string]$existingClient.client_secret }
 $ownerSubject = if ($resetCredentials) { New-RandomUuid } else { [string]$existingClient.owner_subject }
 $ownerPassword = if ($resetCredentials) { New-RandomBase64Url 18 } else { $existingPassword }
-if (-not $clientSecret) { throw 'The existing client_secret is missing. Re-run with -Force to regenerate it.' }
-if (-not $ownerSubject) { throw 'The existing owner_subject is missing. Re-run with -Force to regenerate it.' }
-if (-not $ownerPassword) { throw 'The existing owner password could not be preserved. Re-run with -Force to regenerate it.' }
+if (-not $clientSecret -or -not $ownerSubject -or -not $ownerPassword) {
+    throw 'The existing identity credentials are incomplete. Use -RotateIdentity to regenerate them.'
+}
 
 $identity = [pscustomobject]@{
     client_id     = 'gemini-mcp-gateway'
@@ -147,18 +176,49 @@ $user.username = $OwnerUsername
 $credential.value = $ownerPassword
 $credential.temporary = $false
 
-Write-Utf8NoBom $identityPath (($identity | ConvertTo-Json -Depth 10) + [Environment]::NewLine)
-Write-Utf8NoBom $ownerLoginPath ("Username: $OwnerUsername" + [Environment]::NewLine + "Password: $ownerPassword" + [Environment]::NewLine)
-Write-Utf8NoBom $realmPath (($realm | ConvertTo-Json -Depth 30) + [Environment]::NewLine)
-
+New-Item -ItemType Directory -Path $private -Force | Out-Null
+$realmJson = ($realm | ConvertTo-Json -Depth 30) + [Environment]::NewLine
+$files = [ordered]@{
+    $identityPath = ($identity | ConvertTo-Json -Depth 10) + [Environment]::NewLine
+    $ownerLoginPath = "Username: $OwnerUsername" + [Environment]::NewLine + "Password: $ownerPassword" + [Environment]::NewLine
+    $realmPath = $realmJson
+}
 $keycloak = Find-BundledExecutable $project 'keycloak*' 'bin\kc.bat'
 if ($keycloak) {
     $keycloakRoot = $keycloak.Directory.Parent.FullName
     $importDirectory = Join-Path $keycloakRoot 'data\import'
     New-Item -ItemType Directory -Path $importDirectory -Force | Out-Null
-    Copy-Item -LiteralPath $realmPath -Destination (Join-Path $importDirectory 'gemini-realm.json') -Force
-    Write-Output 'Synced .private\gemini-realm.json to the bundled Keycloak import directory.'
+    $files[(Join-Path $importDirectory 'gemini-realm.json')] = $realmJson
 }
+
+# Stage the complete identity generation before replacing any live file.
+$generation = [Guid]::NewGuid().ToString('N')
+$installed = @()
+try {
+    foreach ($path in $files.Keys) {
+        Write-Utf8NoBom "$path.$generation.tmp" $files[$path]
+    }
+    foreach ($path in $files.Keys) {
+        if ([IO.File]::Exists($path)) {
+            [IO.File]::Replace("$path.$generation.tmp", $path, "$path.$generation.bak")
+        } else {
+            [IO.File]::Move("$path.$generation.tmp", $path)
+        }
+        $installed += $path
+    }
+} catch {
+    foreach ($path in $installed) {
+        if ([IO.File]::Exists("$path.$generation.bak")) {
+            Move-Item -LiteralPath "$path.$generation.bak" -Destination $path -Force
+        } else {
+            [IO.File]::Delete($path)
+        }
+    }
+    throw
+} finally {
+    foreach ($path in $files.Keys) { [IO.File]::Delete("$path.$generation.tmp") }
+}
+foreach ($path in $installed) { [IO.File]::Delete("$path.$generation.bak") }
 
 if ($resetCredentials) {
     Write-Output 'Created identity bootstrap files and generated new credentials.'

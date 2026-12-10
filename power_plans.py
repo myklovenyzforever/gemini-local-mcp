@@ -9,7 +9,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal
@@ -18,9 +18,10 @@ import win32job
 from fastmcp.exceptions import ToolError
 from send2trash.win.modern import send2trash
 
-from drive_files import TEXT_LIMIT, ScopedFiles, _apply_hunks_to_text, _norm_prefix
-from power_checkpoints import CheckpointManager, _line_stats, build_side_by_side, build_unified_diff
+from drive_files import TEXT_LIMIT, ScopedFiles, _apply_hunks_to_text, _io_path, _norm_prefix
+from power_checkpoints import CURRENT_CALL_CONTEXT, CheckpointManager, _line_stats, build_side_by_side, build_unified_diff
 from power_jobs import launch_shell
+from settings import check_protected_command
 
 
 MAX_PLAN_OPERATIONS = 20
@@ -36,23 +37,8 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _read_plan_bytes(path: Path) -> bytes:
-    info = path.stat()
-    if info.st_size > MAX_PLAN_FILE_BYTES:
-        raise ToolError("This file is too large for an in-memory change plan (16 MiB limit).")
-    data = path.read_bytes()
-    if len(data) > MAX_PLAN_FILE_BYTES:
-        raise ToolError("This file is too large for an in-memory change plan (16 MiB limit).")
-    return data
-
-
 def _stage_bytes(destination: Path, data: bytes) -> Path:
-    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".mcp-plan-", delete=False) as output:
+    with tempfile.NamedTemporaryFile(dir=str(_io_path(destination.parent)), prefix=".mcp-plan-", delete=False) as output:
         temporary = Path(output.name)
         try:
             output.write(data)
@@ -62,16 +48,16 @@ def _stage_bytes(destination: Path, data: bytes) -> Path:
             return temporary
         except BaseException:
             output.close()
-            temporary.unlink(missing_ok=True)
+            _io_path(temporary).unlink(missing_ok=True)
             raise
 
 
 def _atomic_restore_bytes(destination: Path, data: bytes) -> None:
     temporary = _stage_bytes(destination, data)
     try:
-        os.replace(temporary, destination)
+        os.replace(_io_path(temporary), _io_path(destination))
     finally:
-        temporary.unlink(missing_ok=True)
+        _io_path(temporary).unlink(missing_ok=True)
 
 
 class PlanManager:
@@ -170,7 +156,7 @@ class PlanManager:
                 info = self.files.checked_info(target)
                 if not stat.S_ISREG(info.st_mode):
                     raise ToolError(f"Operation #{index}: select a regular file.")
-                original = _read_plan_bytes(target)
+                original = self.files.read_bounded(target, MAX_PLAN_FILE_BYTES, "Change plans support files up to 16 MiB.")
             else:
                 original = None
             original_sha = hashlib.sha256(original).hexdigest() if original is not None else None
@@ -246,6 +232,7 @@ class PlanManager:
             raise ToolError("This change plan is too large to cache safely (128 MiB limit).")
         plan = {
             "plan_id": f"plan_{plan_sha[:24]}",
+            "conv_id": (CURRENT_CALL_CONTEXT.get() or {}).get("conv_id"),
             "plan_sha256": plan_sha,
             "title": title,
             "created_at": _utc_now(),
@@ -260,12 +247,31 @@ class PlanManager:
         with self._lock:
             self._cache_plan_unlocked(plan)
         public = self._public_plan(plan)
-        self._emit("plan", {
-            "plan_id": plan["plan_id"], "plan_sha256": plan_sha, "title": title,
-            "file_count": plan["file_count"], "operations_count": plan["operations_count"],
-            "added_lines": plan["added_lines"], "removed_lines": plan["removed_lines"],
-        })
+        self._emit_plan(plan, applied=False)
         return public
+
+    def _emit_plan(self, plan: dict, *, applied: bool) -> None:
+        fields = ("plan_id", "plan_sha256", "title", "file_count", "operations_count", "added_lines", "removed_lines")
+        self._emit("plan", {**{key: plan[key] for key in fields},
+                            "conv_id": (CURRENT_CALL_CONTEXT.get() or {}).get("conv_id") or plan["conv_id"],
+                            "applied": applied})
+
+    def _verify_plan_target(self, entry: dict) -> None:
+        target = entry["target"]
+        if entry["original"] is None:
+            if _io_path(target).exists():
+                raise ToolError(f"Plan conflict for {entry['path']}: a file appeared after the preview.")
+            return
+        try:
+            with self.files.open_checked(target) as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        except FileNotFoundError:
+            raise ToolError(f"Plan conflict for {entry['path']}: the file disappeared after the preview.") from None
+        if actual != entry["original_sha256"]:
+            raise ToolError(
+                f"Plan conflict for {entry['path']}: the file changed after the preview. "
+                "Run plan_changes again before applying."
+            )
 
     def apply_change_plan(self, plan_id: str, expected_sha256: str) -> dict:
         if not isinstance(plan_id, str) or not plan_id or not isinstance(expected_sha256, str):
@@ -277,23 +283,28 @@ class PlanManager:
         if plan["plan_sha256"] != expected_sha256.lower():
             raise ToolError("The plan hash does not match; run plan_changes again and confirm the new preview.")
 
-        with self.files.lock:
+        with self.files.lock, ExitStack() as pins:
+            rechecks = {}
+            verified_states = {}
             for entry in plan["files"]:
                 target = self.files.resolve(entry["abs_path"], missing_ok=True)
+                rechecks[target] = pins.enter_context(self.files.write_parent(target))
                 if target != entry["target"]:
                     raise ToolError(f"The destination changed while the plan was waiting: {entry['path']}")
                 if entry["original"] is None:
-                    if target.exists():
+                    if _io_path(target).exists():
                         raise ToolError(f"Plan conflict for {entry['path']}: a file appeared after the preview.")
+                    verified_states[target] = self.files._file_state(target, digest=False)
                     continue
-                if not target.exists():
+                if not _io_path(target).exists():
                     raise ToolError(f"Plan conflict for {entry['path']}: the file disappeared after the preview.")
-                info = self.files.checked_info(target)
-                if not stat.S_ISREG(info.st_mode) or _file_sha256(target) != entry["original_sha256"]:
+                state = self.files._file_state(target, digest=True)
+                if state[1] != entry["original_sha256"]:
                     raise ToolError(
                         f"Plan conflict for {entry['path']}: the file changed after the preview. "
                         "Run plan_changes again before applying."
                     )
+                verified_states[target] = state
 
             staged: dict[str, Path] = {}
             committed: list[dict] = []
@@ -306,11 +317,13 @@ class PlanManager:
                     with self.files.suppress_mutation_hook():
                         for entry in plan["files"]:
                             target = entry["target"]
+                            rechecks[target]()
+                            self.files._verify_file_state(target, verified_states[target])
                             if entry["after"] is None:
-                                send2trash(str(target))
+                                send2trash(str(_io_path(target)))
                             else:
-                                temporary = staged.pop(_norm_prefix(target))
-                                os.replace(temporary, target)
+                                temporary = staged[_norm_prefix(target)]
+                                os.replace(_io_path(temporary), _io_path(target))
                             committed.append(entry)
                         if self.checkpoints is not None:
                             mutation = {
@@ -335,7 +348,7 @@ class PlanManager:
                         target = entry["target"]
                         try:
                             if entry["original"] is None:
-                                target.unlink(missing_ok=True)
+                                _io_path(target).unlink(missing_ok=True)
                             else:
                                 _atomic_restore_bytes(target, entry["original"])
                         except OSError as exc:
@@ -345,7 +358,7 @@ class PlanManager:
                     raise
             finally:
                 for temporary in staged.values():
-                    temporary.unlink(missing_ok=True)
+                    _io_path(temporary).unlink(missing_ok=True)
 
             results = [
                 {
@@ -359,6 +372,7 @@ class PlanManager:
                 }
                 for entry in plan["files"]
             ]
+            self._emit_plan(plan, applied=True)
             return {
                 "plan_id": plan["plan_id"],
                 "plan_sha256": plan["plan_sha256"],
@@ -490,6 +504,7 @@ def run_checks(
             raise ToolError(f"Check #{index}: command must be a non-empty string of at most 8000 characters.")
         if not isinstance(cwd, str):
             raise ToolError(f"Check #{index}: cwd must be a string.")
+        check_protected_command(command)
         work_dir = files.resolve(cwd, allow_root=True)
         files.checked_directory(work_dir)
         prepared.append(({"name": name.strip(), "command": command}, work_dir))
@@ -511,7 +526,12 @@ class TaskProgressStore:
     def __init__(self, on_event: Callable[[str, dict], None] | None = None):
         self._on_event = on_event
         self._lock = threading.RLock()
-        self._state = {"focus": "", "steps": [], "conv_id": None, "updated_at": None}
+        self._by_conv: dict[str | None, dict] = {}
+        self._last_conv: str | None = None
+
+    @staticmethod
+    def empty(conv_id=None) -> dict:
+        return {"focus": "", "steps": [], "conv_id": conv_id, "updated_at": None}
 
     def update(
         self,
@@ -550,19 +570,53 @@ class TaskProgressStore:
                     "detail": detail,
                 })
         with self._lock:
+            state = self._by_conv.setdefault(conv_id, self.empty(conv_id))
+            self._last_conv = conv_id
             if focus:
-                self._state["focus"] = focus.strip()
-            if conv_id is not None:
-                self._state["conv_id"] = conv_id
+                state["focus"] = focus.strip()
             if normalized_steps is not None:
-                self._state["steps"] = normalized_steps
-            self._state["updated_at"] = _utc_now()
-            snapshot = copy.deepcopy(self._state)
+                state["steps"] = normalized_steps
+            state["updated_at"] = _utc_now()
+            snapshot = copy.deepcopy(state)
         if self._on_event is not None:
             with suppress(Exception):
                 self._on_event("progress", copy.deepcopy(snapshot))
         return snapshot
 
-    def snapshot(self) -> dict:
+    def snapshot(self, conv_id: str | None = None) -> dict:
         with self._lock:
-            return copy.deepcopy(self._state)
+            key = self._last_conv if conv_id is None else conv_id
+            return copy.deepcopy(self._by_conv.get(key, self.empty(key)))
+
+    def snapshot_by_conv(self) -> dict:
+        with self._lock:
+            return copy.deepcopy({key: state for key, state in self._by_conv.items() if key is not None})
+
+    def discard(self, conv_id: str) -> None:
+        with self._lock:
+            self._by_conv.pop(conv_id, None)
+            if self._last_conv == conv_id:
+                self._last_conv = None
+
+    def merge(self, source: str, target: str) -> None:
+        with self._lock:
+            old = self._by_conv.pop(source, None)
+            if old is None:
+                return
+            state = self._by_conv.setdefault(target, self.empty(target))
+            state["focus"] = state["focus"] or old["focus"]
+            ids = {step["id"] for step in state["steps"]}
+            for step in old["steps"]:
+                if step in state["steps"]:
+                    continue
+                step = dict(step)
+                suffix = 2
+                base = step["id"]
+                while step["id"] in ids:
+                    step["id"] = f"{base[:54]}-{suffix}"
+                    suffix += 1
+                ids.add(step["id"])
+                state["steps"].append(step)
+            state["updated_at"] = _utc_now()
+            if self._last_conv == source:
+                self._last_conv = target

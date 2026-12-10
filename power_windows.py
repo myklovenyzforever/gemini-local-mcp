@@ -17,6 +17,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Image
 
 from drive_files import ScopedFiles
+from protected_windows import NATIVE_WINDOWS, window_policy_payload
 from power_files import find_git, archive_member_parts, zip_member_is_directory
 
 
@@ -97,51 +98,17 @@ try {
 }
 """
 
-_SCREENS = """
+_SCREENS = NATIVE_WINDOWS + """
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class McpDesktop {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct Rect { public int Left, Top, Right, Bottom; }
-    private delegate bool WindowCallback(IntPtr window, IntPtr unused);
-    [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr unused);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetWindowText(IntPtr window, StringBuilder text, int count);
-    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
-    public static void EnableDpi() {
-        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; }
-        catch (EntryPointNotFoundException) {}
-        SetProcessDPIAware();
-    }
-    public static Rect FindWindow(string search) {
-        Rect result = new Rect();
-        EnumWindows(delegate(IntPtr handle, IntPtr ignored) {
-            if (!IsWindowVisible(handle)) return true;
-            StringBuilder title = new StringBuilder(1024);
-            if (GetWindowText(handle, title, title.Capacity) <= 0 ||
-                title.ToString().IndexOf(search, StringComparison.OrdinalIgnoreCase) < 0) return true;
-            if (!GetWindowRect(handle, out result) || result.Right <= result.Left || result.Bottom <= result.Top)
-                return true;
-            return false;
-        }, IntPtr.Zero);
-        return result;
-    }
-}
-'@
-[McpDesktop]::EnableDpi()
 $screens = @([Windows.Forms.Screen]::AllScreens | Sort-Object -Property Primary -Descending)
 """
 
 _CAPTURE = _DRAWING + _SCREENS + """
 $virtual = [Windows.Forms.SystemInformation]::VirtualScreen
-if ($request.title) {
-    $window = [McpDesktop]::FindWindow($request.title)
+if ($request.window_title) {
+    $target = Find-NativeWindow
+    $request | Add-Member -NotePropertyName hwnd -NotePropertyValue $target.Hwnd
+    $window = $target.Bounds
     if ($window.Right -le $window.Left -or $window.Bottom -le $window.Top) {
         throw 'No visible window matches that title.'
     }
@@ -160,10 +127,37 @@ if ($bounds.Width -le 0 -or $bounds.Height -le 0) { throw 'The requested screen 
 $bitmap = [Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
 $graphics = [Drawing.Graphics]::FromImage($bitmap)
 try {
+    $before = @(Get-NativeWindows | Where-Object Protected)
     $graphics.CopyFromScreen($bounds.Location, [Drawing.Point]::Empty, $bounds.Size)
+    $after = @(Get-NativeWindows | Where-Object Protected)
+    if ($request.window_title) {
+        $current = Find-NativeWindow
+        if ($current.Pid -ne $target.Pid) { throw 'The capture target changed.' }
+    }
+    function Geometry($windows) {
+        @($windows | ForEach-Object {
+            if (-not $_.HasBounds) { throw 'Protected window geometry is unavailable.' }
+            $r = $_.Bounds
+            "$($_.Hwnd),$($r.Left),$($r.Top),$($r.Right),$($r.Bottom)"
+        } | Sort-Object) -join '|'
+    }
+    if ((Geometry $before) -ne (Geometry $after)) { throw 'Protected windows moved during capture; retry.' }
+    $masked = 0
+    foreach ($w in $after) {
+        $r = $w.Bounds
+        $clip = [Drawing.Rectangle]::Intersect($bounds, [Drawing.Rectangle]::FromLTRB($r.Left,$r.Top,$r.Right,$r.Bottom))
+        if ($clip.Width -le 0 -or $clip.Height -le 0) { continue }
+        $clip.Offset(-$bounds.X, -$bounds.Y)
+        $graphics.FillRectangle([Drawing.Brushes]::Black, $clip)
+        $graphics.SetClip($clip)
+        $graphics.DrawString('Protected', [Drawing.SystemFonts]::MessageBoxFont, [Drawing.Brushes]::White, $clip.X+3, $clip.Y+3)
+        $graphics.ResetClip()
+        $masked++
+    }
     $result = ConvertTo-Png $bitmap $request.maximum
     $result.source = $source
     $result.monitors_available = $screens.Count
+    $result.masked_windows = $masked
     $result
 } finally {
     $graphics.Dispose()
@@ -216,9 +210,10 @@ def _powershell(script: str, payload: dict, *, timeout: int = 15) -> dict:
     source = (
         "$ErrorActionPreference = 'Stop'\n"
         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-        "$request = [Console]::In.ReadToEnd() | ConvertFrom-Json\n"
+        "$inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json\n"
+        "$request = $inputData.request\n"
         "try {\n"
-        "$result = & {\n" + script + "\n}\n"
+        "$result = & ([ScriptBlock]::Create($inputData.script))\n"
         "[Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 8))\n"
         "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }\n"
     )
@@ -226,7 +221,7 @@ def _powershell(script: str, payload: dict, *, timeout: int = 15) -> dict:
     try:
         process = subprocess.run(
             ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded],
-            input=json.dumps(payload, ensure_ascii=True).encode("ascii"), capture_output=True,
+            input=json.dumps({"script": script, "request": payload}, ensure_ascii=True).encode("ascii"), capture_output=True,
             timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -305,7 +300,7 @@ def view_image(
         if archive_member is None:
             if source.suffix.casefold() not in IMAGE_SUFFIXES:
                 raise ToolError("Choose a PNG, JPEG, WebP, GIF, or BMP image.")
-            with source.open("rb") as stream:
+            with files.open_checked(source) as stream:
                 data = stream.read(64 * 1024 * 1024 + 1)
             if len(data) > 64 * 1024 * 1024:
                 raise ToolError("Image files must be at most 64 MiB.")
@@ -315,7 +310,7 @@ def view_image(
                 raise ToolError("Choose an image member inside the archive.")
             if source.suffix.casefold() not in (".zip", ".docx", ".pptx", ".xlsx"):
                 raise ToolError("Image members are supported in .zip, .docx, .pptx, and .xlsx archives.")
-            with zipfile.ZipFile(source) as package:
+            with files.open_checked(source) as source_stream, zipfile.ZipFile(source_stream) as package:
                 member = package.getinfo(archive_member)
                 archive_member_parts(member.orig_filename)
                 if zip_member_is_directory(member) or member.file_size > 16 * 1024 * 1024:
@@ -353,8 +348,10 @@ def view_image(
 def capture_screen(monitor: int, window_title: str | None, max_dimension: int) -> list:
     if monitor < 0 or not 1 <= max_dimension <= 8192:
         raise ToolError("Choose a nonnegative monitor and max_dimension between 1 and 8192.")
-    result = _powershell(_CAPTURE, {"monitor": monitor, "title": (window_title or "").strip(), "maximum": max_dimension})
-    return _image_payload(result, {"source": result["source"], "monitors_available": result["monitors_available"]})
+    result = _powershell(_CAPTURE, {"monitor": monitor, "window_title": (window_title or "").strip(),
+                                   "maximum": max_dimension, **window_policy_payload()})
+    return _image_payload(result, {"source": result["source"], "monitors_available": result["monitors_available"],
+                                  "masked_windows": result.get("masked_windows", 0)})
 
 
 def read_clipboard(files: ScopedFiles, include_image: bool) -> dict | list:

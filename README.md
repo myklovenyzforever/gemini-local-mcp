@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/myklovenyzforever/gemini-local-mcp?label=Release)](https://github.com/myklovenyzforever/gemini-local-mcp/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6)](./README.md#支持的系统与客户端)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](./requirements.txt)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-53%20%2F%2054%20(32%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-53%20%2F%2054%20(31%20Read--Only)-2ECC71)](./gemini-skill/TOOLS-CHEATSHEET.md)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](./LICENSE)
 
 [中文说明](./README.md) | [English README](./README.en.md) | [更新日志 (CHANGELOG)](./CHANGELOG.md) | [54 项工具速查表](./gemini-skill/TOOLS-CHEATSHEET.md)
@@ -28,17 +28,17 @@
 
 ## 核心特性
 
-- **100% 官方标准合规接入**：基于 FastMCP（Streamable HTTP）+ 本机单用户 Keycloak（OAuth 2.1 + PKCE）+ Cloudflare Tunnel HTTPS 转发，同时兼容动态客户端注册（DCR）、`client_secret_basic` 与 Google Account Linking 表单鉴权，零抓包、零逆向、零封号风险。
-- **Antigravity Desktop 对标级 53 / 54 项全栈工具（32 项只读免弹窗 + 4 档场景动态切换）**：
+- **MCP 与 OAuth 接入**：基于 FastMCP（Streamable HTTP）+ 本机单用户 Keycloak（OAuth 2.1 + PKCE）+ Cloudflare Tunnel HTTPS 转发，同时兼容动态客户端注册（DCR）、`client_secret_basic` 与 Google Account Linking 表单鉴权，通过配置的 HTTPS 端点交换 MCP 请求与 OAuth 令牌。
+- **Antigravity Desktop 对标级 53 / 54 项全栈工具（31 项注册为只读 + 4 档场景动态切换）**：
   - **自动时光机快照与一键回滚**：所有写操作底层自动保存 SHA-256 去重快照，支持在工作台双栏红绿对比 Diff 并按单文件或整轮秒级撤回（新建文件自动入回收站，撤回前自动生成防悔快照，内置外部修改冲突拦截）；
   - **交付物沙箱实时预览 & 全套 Office 引擎**：零额外依赖原生生成 `.docx`、`.xlsx` 和 **16:9 `.pptx` 幻灯片**，支持调用本机隔离 Office COM 导出高保真 `.pdf`（`office_export`），并在工作台右侧 `<iframe>` 实时渲染 HTML、Markdown、Mermaid、LaTeX、SVG、PDF、图片与 Office 文档；
   - **极速检索、预演批改与代码智能**：`search_text` 自动启用 `ripgrep` 极速引擎；`plan_changes` + `apply_change_plan` 将最多 20 步跨文件改动合并为“只读 Diff 预演 → 单次确认原子落盘”；`run_checks` 并发执行最多 8 项检查；`code_intel` 提供 AST + `rg` 定义/引用跳转与 `ruff`/`pyright`/`tsc` 诊断；
   - **原生 CDP 浏览器、多模型子智能体、Win32 UIA 与科研软件联动**：零 Playwright 驱动独立隔离 Profile 的 Edge/Chrome（`[e1]` 快照、点击输入、脱敏 Console/Network 日志与网页截图）；后台非阻塞调度本机 `codex` / `stepcode` CLI（支持隔离临时 `git worktree` 编码与审查合并）；`.NET UIAutomation` 桌面无障碍操控（敏感窗口黑名单 + 托盘/工作台一键暂停开关）；本机装有 Origin / Aspen Plus 时自动暴露 `science_connector`。
-- **Gemini 原生视觉实时工作台、`3:1` 自动磁吸伴随 & 高清透明星标托盘管家（`127.0.0.1:17662`）**：
-  - **100% 零封号风险的 `3:1` 双窗自动磁吸伴随（`power_dock.py`）**：纯操作系统级 Win32 窗口外框定位（0 调试端口、0 网页注入、0 模拟点击，自动扣除 Win11 透明阴影边框与高分屏 DPI 误差）——**双击打开原装 `Gemini.exe` 时自动在右侧 `25%` 伴随弹出工作台（默认 `3:1`）**，支持**右侧固定 `25%~80%` 上下限比例滑块**、一键左右互换，以及双窗同步最小化/唤醒置前；
-  - **与 `Gemini.exe` 同源的 Material-3 高级感 UI & 本地 IDE 三件套**：采用冷雾灰蓝/深空灰双主题、单行胶囊顶栏与线性 SVG 图标，内置 **`动态` · `文件`（目录树浏览 + 512 KiB 在线直编保存自动建快照）· `终端`（交互式 PowerShell 控制台）· `审查`（✨ 实时预览 / 🔀 Diff 与撤回 / 🌐 浏览器 / 🤖 子智能体）** 四大胶囊视图，以及**底部提示词上下文一键组装栏**（一键复制 `@路径`、`L起-L止` 代码行与终端输出去左栏 `Ctrl+V`）；
-  - 物理绑定 `127.0.0.1` 本地回环并内置 `Origin`/`Host`/`X-HUD-Token` 防跨站请求保护与严格预览沙箱 `Content-Security-Policy`（`connect-src 'none'`），绝不通过公网隧道暴露；
-  - **32 位透明抗锯齿星标系统托盘管家（`tray_host.py`）**：4×4 超采样透明渐变四角星 + 绿/黄/红状态呼吸点，支持左键一键 `3:1` 并排唤起、自动伴随开关、**工具场景档位子菜单**、**桌面无障碍操控 (UIA) 紧急开关**与任务完成气泡通知。
+- **Antigravity（AGY）风格实时工作台、`3:1` 自动磁吸伴随 & 高清透明星标托盘管家（`127.0.0.1:17662`）**：
+  - **基于 Win32 的 `3:1` 双窗自动磁吸伴随（`power_dock.py`）**：纯操作系统级 Win32 窗口外框定位（0 调试端口、0 网页注入、0 模拟点击，自动扣除 Win11 透明阴影边框、高分屏 DPI 误差并锚定 `Gemini.exe` 所在显示器）——**双击打开原装 `Gemini.exe` 时自动在右侧 `25%` 伴随弹出工作台（默认 `3:1`）**，支持**右侧固定 `25%~80%` 上下限比例滑块**、手动调整自动暂停/一键恢复、左右互换与原生 DWM 深浅色标题栏同步；
+  - **Antigravity（AGY）精密 IDE 风格 UI & 本地三件套（`hud_assets/`）**：采用 AGY 黑曜石石墨暗色与冷灰白浅色双主题、顶部克制氛围光晕、等宽代码数据排版与单线 SVG 图标，内置 **`动态` · `文件`（目录树浏览 + 512 KiB 在线直编保存自动建快照 + 一键重载）· `终端`（交互式 PowerShell 控制台）· `审查`（实时预览 / 红绿 Diff 与撤回 / 浏览器 / 子智能体）** 四大分段视图，以及**按对话隔离的底部提示词组装栏**（一键引用失败检查、当前差异或生成交接摘要）；
+  - 物理绑定 `127.0.0.1` 本地回环并内置 `Host`/`Origin`/`Sec-Fetch-Site`/`X-HUD-Token` + 端口绑定 `HttpOnly` Cookie 鉴权（重启 MCP 后自动续签自愈 SSE 推送），搭配严格预览沙箱 `Content-Security-Policy`（多文件本地 HTML 同目录安全内联且不降级沙箱隔离），绝不通过公网隧道暴露；
+  - **32 位透明抗锯齿星标系统托盘管家（`tray_host.py`）**：4×4 超采样透明渐变四角星 + 状态呼吸点，分级子菜单支持一键 `3:1` 并排唤起、自动伴随开关、**工具场景档位**、**桌面无障碍操控 (UIA) 开关（默认关闭）**，内置 Explorer 重启图标自动恢复与气泡异常兜底。
 - **纵深防御本地安全模型**：
   - 支持最小单目录沙箱（默认 `./pilot`）、多目录白名单，或动态全盘模式（`all_drives` + 系统/密钥目录黑名单）；
   - 强制屏蔽 MCP 自身运行与 `.private` 凭据目录，拦截 NTFS 重解析点（符号链接/目录联接）、NTFS 8.3 短路径别名绕过、UNC 路径、压缩包 Zip-Slip 路径穿越、恶意 `.git/config` 外部钩子及本机/内网 SSRF 请求。
@@ -80,7 +80,7 @@
 | `httpx2` | `>=2.16.0` | 必选 | 支撑 `http_fetch` / `http_download` 安全抓取与流式下载，以及 `verify_local.py` / `verify_oauth.py` 联调自检。 |
 | `Send2Trash` | `==2.2.0` | 必选 | 支撑 `recycle_path` 将文件安全移入 Windows 回收站而非直接物理抹除。 |
 | `pywin32` | `>=311` | 必选（Windows） | 支撑 `background_job_control` 创建 Windows Job Object 托管后台子进程树及 Win32 路径检查。 |
-| `pypdf` | `>=5.0.0` | 推荐（可选降级） | 支撑 `read_document` 提取 `.pdf` 目录书签与分页文本；若未安装，其余 37 项工具与 `.docx/.xlsx/.pptx` 读写仍可正常使用。 |
+| `pypdf` | `>=5.0.0` | 推荐（可选降级） | 支撑 `read_document` 提取 `.pdf` 目录书签与分页文本；若未安装，53 项通用工具仍可注册，Office 格式可继续读写。 |
 
 ### 3. 按需可选系统工具（Optional Host Tools，自动探测、缺失优雅降级）
 - **`ripgrep`（`rg.exe`）**：检测到时自动为 `search_text` 与 `code_intel` 提供百倍多核全文/正则搜索加速（未安装时自动无缝回退至内置纯 Python 引擎）。
@@ -105,7 +105,7 @@ Cloudflare Tunnel (bin/cloudflared.exe)
         └──► 127.0.0.1:17658  FastMCP v2.1 Server (53/54 Tools + Auto Checkpoints + Dynamic Profiles)
                                    │
                                    ├──► 127.0.0.1:17662  Gemini-Styled Live IDE Workbench & PiP (文件直编/终端/预览/Diff回滚)
-                                   ├──► power_dock.py    纯 Win32 零风险 3:1 双窗自动伴随与 25%~80% 比例磁吸引擎
+                                   ├──► power_dock.py    Win32 窗口几何 3:1 双窗自动伴随与 25%~80% 比例磁吸引擎
                                    └──► tray_host.py     32 位透明星标系统托盘管家 (自动伴随/场景档位/UIA 紧急开关)
 ```
 
@@ -113,7 +113,7 @@ Cloudflare Tunnel (bin/cloudflared.exe)
 
 ## 53 / 54 项内置工具一览
 
-完整参数签名请查阅 [`gemini-skill/TOOLS-CHEATSHEET.md`](./gemini-skill/TOOLS-CHEATSHEET.md)：
+括号内为 `readOnlyHint: true` 数量。`all` 有 53（31）项，`coding` 有 43（26）项，`office_research` 有 31（18）项，`automation` 有 29（19）项。检测到科研软件时，全能与办公档各增加一个 `science_connector`。参数与降级路径见[工具速查表](./gemini-skill/TOOLS-CHEATSHEET.md)。
 
 | 能力分类 | 数量 | 包含工具 |
 | :--- | :---: | :--- |
@@ -207,7 +207,7 @@ python -m venv .venv
   Gemini Skills 上传框仅支持直接拖入**文件夹**或 `.md / .txt / .py / .pdf / .csv` 文件，不支持 `.zip` 压缩包，请直接拖入解压后的 `gemini-skill` 文件夹。
 - **为什么实时看板在切换不同 Gemini 聊天时都进了同一个对话分组？**  
   请检查看板右上角是否开启了橙色的 **「🔒 已锁定当前对话」**；点击切换回 **「🎯 智能自动分流」**（或手动点 **「➕ 新对话」**）即可按项目目录与时间自动归类。
-- **安全边界提醒**：初次使用建议先用默认 [`file-scope.example.json`](./file-scope.example.json)（仅开放 `./pilot`）；`run_command` 与 `background_job_control` 以当前 Windows 登录用户权限运行 PowerShell/cmd 命令，在 Gemini 弹出写文件或执行命令确认框时请核对参数后再放行；切勿将 `.private/` 目录上传或分享给他人。
+- **安全边界提醒**：初次使用建议先用默认 [`file-scope.example.json`](./file-scope.example.json)（仅开放 `./pilot`）；`run_command` 与 `background_job_control` 以当前 Windows 登录用户权限运行 PowerShell/cmd 命令，`protected_mode` 下的命令规则检查属于**防误操作护栏（best-effort guardrail）而非操作系统级内核沙箱**，在 Gemini 弹出写文件或执行命令确认框时请核对参数后再放行；切勿将 `.private/` 目录上传或分享给他人。
 
 ## 开源协议
 

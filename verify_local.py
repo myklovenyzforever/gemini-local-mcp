@@ -45,6 +45,7 @@ from power_files import archive_member_parts, find_git
 from power_jobs import BackgroundJobManager
 from power_tools import _AgentMemory
 from server import BASE, MAX_CMD_STDERR_BYTES, MAX_CMD_STDOUT_BYTES, ScopeConfig, _load_hud_token, create_server
+from verify_wave1 import development_site
 
 
 URL = "http://127.0.0.1:17659/mcp"
@@ -222,7 +223,11 @@ def verify_legacy_activity_history(store_file: Path, *, use_locked: bool):
         assert verify_conv["last_call_at"] == verify_conv["updated_at"] == epoch + 481
     persisted = json.loads(store_file.read_text(encoding="utf-8"))
     assert persisted["version"] == 3
-    assert ActivityHub(storage_path=store_file).full_state() == state
+    restored = ActivityHub(storage_path=store_file).full_state()
+    assert restored["instance_id"] != state["instance_id"]
+    assert {key: value for key, value in restored.items() if key not in ("state_rev", "instance_id")} == {
+        key: value for key, value in state.items() if key not in ("state_rev", "instance_id")
+    }
 
 
 def verify_conversation_engine():
@@ -386,7 +391,9 @@ async def _verify_desktop_tools(root: Path):
             cleanup.touch()
             with patch("drive_files.send2trash", side_effect=lambda path: Path(path).unlink()) as recycle:
                 result = await client.call_tool("recycle_path", {"path": cleanup.name})
-                assert result.structured_content == {"path": cleanup.name, "recycled": True}
+                saved = dict(result.structured_content)
+                assert saved.pop("checkpoint")["recoverable"] == "full"
+                assert saved == {"path": cleanup.name, "recycled": True}
                 recycle.assert_called_once_with(str(cleanup))
                 assert not cleanup.exists()
 
@@ -453,7 +460,9 @@ def _verify_http_validation():
                     return result.structured_content
 
             sent.clear()
-            assert asyncio.run(download_tool()) == {
+            downloaded = asyncio.run(download_tool())
+            assert downloaded.pop("checkpoint")["recoverable"] == "full"
+            assert downloaded == {
                 "path": "payload.bin", "bytes_written": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
                 "content_type": "application/octet-stream", "final_url": "https://second.example/download",
             }
@@ -581,12 +590,12 @@ def _verify_edit_rollback(root: Path):
     write = files._atomic_write_bytes
     disk_failed = False
 
-    def fail_last(destination, content, *, replace_existing):
+    def fail_last(destination, content, *, replace_existing, **kwargs):
         nonlocal disk_failed
         if disk_failed or destination.name == "fail.txt":
             disk_failed = True
             raise OSError("injected write failure")
-        write(destination, content, replace_existing=replace_existing)
+        write(destination, content, replace_existing=replace_existing, **kwargs)
 
     with patch.object(files, "_atomic_write_bytes", side_effect=fail_last):
         try:
@@ -734,9 +743,9 @@ async def _verify_monitor_cancellation_and_save(root: Path):
     assert ActivityHub(storage_path=history).full_state()["items"] == hub.full_state()["items"]
 
 
-async def _sse_client(port: int):
+async def _sse_client(port: int, hud_headers: dict):
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
+    writer.write(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-HUD-Token: {hud_headers['X-HUD-Token']}\r\n\r\n".encode("ascii"))
     await writer.drain()
     assert b"200 OK" in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
     headers = await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
@@ -755,7 +764,7 @@ async def _verify_sse_lifecycle():
     async with asyncio.timeout(5):
         async with run_monitor_server(hub, 0) as monitor:
             port = monitor.sockets[0].getsockname()[1]
-            reader, writer, state = await _sse_client(port)
+            reader, writer, state = await _sse_client(port, {"X-HUD-Token": hub.hud_token})
             assert state["items"] == []
             hub.start_call("read_text", {"path": "live.txt"})
             for index in range(260):
@@ -765,7 +774,7 @@ async def _verify_sse_lifecycle():
             writer.close()
             with suppress(ConnectionError):
                 await writer.wait_closed()
-            reader, writer, state = await _sse_client(port)
+            reader, writer, state = await _sse_client(port, {"X-HUD-Token": hub.hud_token})
             assert state["items"][0]["target_path"] == "live.txt"
             assert hub._subscribers
         assert not hub._subscribers
@@ -794,13 +803,16 @@ async def _verify_hud_security(root: Path):
         async with run_monitor_server(hub, 0) as monitor:
             port = monitor.sockets[0].getsockname()[1]
             async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5) as client:
+                for protected_path in ("/api/state", "/events"):
+                    assert (await client.get(protected_path)).status_code == 403
+                assert (await client.get("/api/health")).raise_for_status().json()["online"]
                 page = await client.get("/")
                 assert f'<meta name="hud-token" content="{hub.hud_token}">' in page.text
                 assert page.headers["X-Frame-Options"] == "DENY"
-                assert (await client.get("/api/state", headers={"Host": "LoCaLhOsT"})).status_code == 200
+                assert (await client.get("/api/state", headers={"Host": f"LoCaLhOsT:{port}", "X-HUD-Token": hub.hud_token})).status_code == 200
                 for headers in (
                     {"Host": "external.invalid"}, {"Host": "localhost.external.invalid"},
-                    {"Host": ""}, {"Host": "127.0.0.1:65536"}, {"Origin": "null"},
+                    {"Host": ""}, {"Host": "localhost"}, {"Origin": f"http://localhost:{port % 65535 + 1}"}, {"Host": "127.0.0.1:65536"}, {"Origin": "null"},
                     {"Origin": "https://external.invalid"}, {"Origin": "http://127.0.0.1.external.invalid"},
                 ):
                     assert (await client.get("/api/state", headers=headers)).status_code == 403, headers
@@ -862,7 +874,8 @@ def verify_v11_units():
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         _verify_edit_rollback(root)
-        asyncio.run(_verify_offline_roots(root))
+        with patch.object(local_mcp, "BASE", root / "simulated-installation"):
+            asyncio.run(_verify_offline_roots(root))
         asyncio.run(_verify_monitor_cancellation_and_save(root))
         asyncio.run(_verify_hud_security(root))
         with patch("server.PRIVATE", root / "private"):
@@ -885,7 +898,7 @@ def _verify_auto_companion():
         hud = 20
 
     with tempfile.TemporaryDirectory(dir=BASE) as temp, patch.multiple(
-        power_dock, find_gemini_window=lambda: gemini, find_hud_window=lambda: hud,
+        power_dock, find_gemini_window=lambda: gemini, find_hud_window=lambda *_: hud,
         find_gemini_executable=lambda: None, _available_window=lambda hwnd: hwnd in (gemini, hud),
         _find_hud_browser=lambda: Path(temp) / "chrome.exe",
         win32gui=SimpleNamespace(IsIconic=iconic.__contains__, GetForegroundWindow=lambda: gemini),
@@ -1014,10 +1027,11 @@ def verify_v20_units():
     window_api = SimpleNamespace(
         IsIconic=iconic.__contains__, ShowWindow=show,
         GetForegroundWindow=lambda: foreground, SetWindowPos=lambda *args: calls.append(args),
+        GetWindowRect=lambda hwnd: gemini if hwnd == gemini_hwnd else hud,
     )
     with tempfile.TemporaryDirectory(dir=BASE) as temp, patch.multiple(
         power_dock, win32gui=window_api, _work_area=lambda hwnd: work_area,
-        find_gemini_window=lambda: gemini_hwnd, find_hud_window=lambda: hud_hwnd,
+        find_gemini_window=lambda: gemini_hwnd, find_hud_window=lambda *_: hud_hwnd,
         find_gemini_executable=lambda: None, _available_window=lambda hwnd: True,
         _is_zoomed=zoomed.__contains__, _visible_window_rect=lambda hwnd, target: target,
     ):
@@ -1078,7 +1092,7 @@ def verify_v20_units():
             gemini_exe, browser_exe = Path(temp) / "Gemini.exe", Path(temp) / "chrome.exe"
             dock.set_monitor_port(12345)
             with patch.multiple(
-                power_dock, find_gemini_window=lambda: None, find_hud_window=lambda: None,
+                power_dock, find_gemini_window=lambda: None, find_hud_window=lambda *_: None,
                 find_gemini_executable=lambda: gemini_exe, _find_hud_browser=lambda: browser_exe,
             ), patch.object(dock, "_wait_for_window", side_effect=[hud_hwnd, gemini_hwnd]) as wait, \
                     patch("power_dock.subprocess.Popen") as launch:
@@ -1133,7 +1147,7 @@ def verify_power_tools_integration(call, root: Path):
     assert "## 报告标题" in word["text"] and r"A\|B" in word["tables"][0]
     assert word["comments"][0]["text"] == "Review note" and word["embedded_images"][0]["member"] == "word/media/chart.png"
     workbook = structured("read_document", path=path("data.xlsx"), max_rows=2)
-    assert workbook["sheets"] == ["Data", "Other"] and workbook["total_rows"] == 3
+    assert workbook["sheets"] == ["Data", "Other"] and workbook["next_row"] == 3 and workbook["truncated"]
     assert workbook["rows"] == [["共享文本", None, 25], []] and "共享文本" in workbook["markdown"]
     assert structured("read_document", path=path("data.xlsx"), start_row=3)["rows"] == [["Inline", False]]
     assert structured("read_document", path=path("data.xlsx"), sheet="Other")["rows"] == [[None, 99]]
@@ -1388,8 +1402,8 @@ def _verify_streamed_command(call, cwd: str):
         assert result["stdout_truncated"] == result["stderr_truncated"] == bool(extra)
 
 
-def _verify_job_hud(client, call, cwd: str, hud_url: str, headers: dict):
-    with client.stream("GET", hud_url + "/events", timeout=10) as stream:
+def _verify_job_hud(client, call, cwd: str, hud_url: str, hud_headers: dict):
+    with client.stream("GET", hud_url + "/events", headers=hud_headers, timeout=10) as stream:
         lines = stream.raise_for_status().iter_lines()
         assert json.loads(next(lines)[6:])["type"] == "state"
         started = call("background_job_control", action="start", cwd=cwd, command=(
@@ -1414,13 +1428,13 @@ def _verify_job_hud(client, call, cwd: str, hud_url: str, headers: dict):
         assert first["stdout"] == first["stderr"] == ""
         live = wait_for_job(lambda job: len(job["stdout"]) == len(job["stderr"]) == 6000)
         assert live["status"] == "running" and live["started_at"] > 0
-        snapshot = client.get(hud_url + "/api/state").raise_for_status().json()
+        snapshot = client.get(hud_url + "/api/state", headers=hud_headers).raise_for_status().json()
         observed = next(job for job in snapshot["jobs"] if job["job_id"] == job_id)
         assert observed["stdout"] == "o" * 6000 and observed["stderr"] == "e" * 6000, {
             name: (len(observed[name]), repr(observed[name][-32:]), len(live[name]), repr(live[name][-32:]))
             for name in ("stdout", "stderr")
         }
-        stopped = client.post(hud_url + "/api/jobs/stop", json={"job_id": job_id}, headers=headers).raise_for_status().json()
+        stopped = client.post(hud_url + "/api/jobs/stop", json={"job_id": job_id}, headers=hud_headers).raise_for_status().json()
         assert stopped["ok"] and stopped["job"]["status"] == "stopped"
         assert wait_for_job(lambda job: job["status"] == "stopping")["job_id"] == job_id
         finished = wait_for_job(lambda job: job["status"] == "stopped")
@@ -1455,7 +1469,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
         assert marker in hud_html, marker
     assert "dockPresetSelect" not in hud_html and "dockSnapBtn" not in hud_html
 
-    dock = client.get(hud_url + "/api/state").raise_for_status().json()["dock"]
+    dock = client.get(hud_url + "/api/state", headers=hud_headers).raise_for_status().json()["dock"]
     assert dock["preset"] == "left_75" and dock["gemini_side"] == "left" and not dock["docked"] and not dock["magnetic_follow"]
     assert dock["auto_companion"] is True
     assert (dock["ratio"], dock["default_ratio"], dock["min_ratio"], dock["max_ratio"]) == (0.75, 0.75, 0.25, 0.80)
@@ -1470,7 +1484,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
 
     assert dock_action("status")["preset"] == dock["preset"]
     assert client.post(hud_url + "/api/dock", json={"action": "status", "auto_launch": False}).status_code == 403
-    with client.stream("GET", hud_url + "/events", timeout=10) as stream:
+    with client.stream("GET", hud_url + "/events", headers=hud_headers, timeout=10) as stream:
         lines = stream.raise_for_status().iter_lines()
         initial = json.loads(next(lines).removeprefix("data: "))
         assert initial["type"] == "state" and initial["state"]["dock"]["preset"] == "left_75"
@@ -1500,7 +1514,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
         for enabled in (False, True):
             companion = dock_action("set_auto_companion", auto_companion=enabled)
             assert dock_event() == companion and companion["auto_companion"] is enabled and not companion["docked"]
-    assert client.get(hud_url + "/api/state").raise_for_status().json()["dock"]["preset"] == "left_75"
+    assert client.get(hud_url + "/api/state", headers=hud_headers).raise_for_status().json()["dock"]["preset"] == "left_75"
     rejected_dock = client.post(
         hud_url + "/api/dock", headers=hud_headers,
         json={"action": "set_preset", "preset": "unknown", "auto_launch": False},
@@ -1543,7 +1557,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
     assert opened["text"] == "# Before\r\n\r\n" and opened["size_bytes"] == len(ide_file.read_bytes())
     checkpoint_count = structured("checkpoint_inspect", action="list")["count"]
     updated_text = "# 工作台笔记\r\n\r\n"
-    with client.stream("GET", hud_url + "/events", timeout=10) as stream:
+    with client.stream("GET", hud_url + "/events", headers=hud_headers, timeout=10) as stream:
         lines = stream.raise_for_status().iter_lines()
         assert json.loads(next(lines).removeprefix("data: "))["type"] == "state"
         saved = ide("write", path=str(ide_file), text=updated_text, expected_sha256=opened["sha256"])
@@ -1565,6 +1579,8 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
         for snapshot in checkpoints["snapshots"]
     )
     artifact = next(item for item in structured("artifact_inspect", action="list")["artifacts"] if item["path"] == saved["path"])
+    assert "preview_url" not in artifact
+    artifact = structured("artifact_inspect", action="preview", artifact_id=artifact["artifact_id"])
     assert "<h1>工作台笔记</h1>" in client.get(hud_url + artifact["preview_url"]).raise_for_status().text
 
     large = str(ide_dir / "large.txt")
@@ -1574,7 +1590,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
     assert ide_post("write", path=large, text=large_text + "x").status_code == 400
     (ide_dir / "many-lines.txt").write_text("x\n" * 4001, encoding="utf-8", newline="\n")
     truncated = ide("read", path=str(ide_dir / "many-lines.txt"))
-    assert truncated["truncated"] and truncated["end_line"] == 4000
+    assert truncated["truncated"] and truncated["read_only"] and truncated["end_line"] == 400
 
     protected = str(BASE / "server.py")
     assert ide_post("read", path=protected).status_code == 400
@@ -1584,7 +1600,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
     started = ide("terminal", cwd=str(ide_dir), command="Write-Output 'ide-term-ok'")
     assert started["cwd"] == str(ide_dir)
     for _ in range(80):
-        jobs = client.get(hud_url + "/api/state").raise_for_status().json()["jobs"]
+        jobs = client.get(hud_url + "/api/state", headers=hud_headers).raise_for_status().json()["jobs"]
         job = next((item for item in jobs if item["job_id"] == started["job"]["job_id"]), None)
         if job and job["status"] not in ("running", "stopping"):
             break
@@ -1597,7 +1613,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
         steps=[{"title": "步骤一", "status": "done"}, {"title": "步骤二", "status": "in_progress"}],
     )
     assert progress["focus"] == "v2.0 验收" and len(progress["steps"]) == 2
-    state = client.get(hud_url + "/api/state").raise_for_status().json()
+    state = client.get(hud_url + "/api/state", headers=hud_headers).raise_for_status().json()
     assert state["progress"]["focus"] == "v2.0 验收" and len(state["progress"]["steps"]) == 2
 
     widget_path = f"{subdir_rel}/widget.html"
@@ -1615,7 +1631,8 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
     artifact = next(
         (item for item in artifacts if Path(item.get("abs_path", "")).name == "widget.html"), None,
     )
-    assert artifact is not None and artifact["preview_url"]
+    assert artifact is not None and all("preview_url" not in item for item in artifacts)
+    artifact = structured("artifact_inspect", action="preview", artifact_id=artifact["artifact_id"])
     preview = client.get(hud_url + artifact["preview_url"])
     assert preview.status_code == 200 and preview.content == widget_content.encode("utf-8")
     csp = preview.headers.get("Content-Security-Policy", "")
@@ -1708,10 +1725,11 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
     if browser_available:
         session_id = f"v20-{secrets.token_hex(6)}"
         try:
-            snapshot = structured(
-                "browser_inspect", action="open_snapshot", url=hud_url + "/",
-                session_id=session_id, headless=True,
-            )
+            denied = call("browser_inspect", action="open_snapshot", url=hud_url + "/", session_id=session_id)
+            assert denied.get("isError") and "protected" in denied["content"][0]["text"].casefold()
+            with development_site() as (origin, _):
+                snapshot = structured("browser_inspect", action="open_snapshot", url=origin,
+                                      session_id=session_id, headless=True)
             assert snapshot["title"] and snapshot["elements"]
         finally:
             closed = structured("browser_act", action="close", session_id=session_id)
@@ -1748,7 +1766,7 @@ def verify_v20_suite(call, client, hud_url, hud_headers, token, version, subdir_
         science = structured("science_connector", app="origin", action="probe")
         assert science["available"] is True
 
-    with client.stream("GET", hud_url + "/events", timeout=10) as stream:
+    with client.stream("GET", hud_url + "/events", headers=hud_headers, timeout=10) as stream:
         lines = stream.raise_for_status().iter_lines()
         initial_line = next(lines)
         assert initial_line.startswith("data: ") and json.loads(initial_line[6:])["type"] == "state"
@@ -1939,7 +1957,7 @@ def main():
             hud_token = re.search(r'<meta name="hud-token" content="([A-Za-z0-9_-]+)">', hud_html)[1]
             hud_headers = {"X-HUD-Token": hud_token}
             _verify_job_hud(client, call, subdir, hud_url, hud_headers)
-            hud_state = client.get(hud_url + "/api/state").raise_for_status().json()
+            hud_state = client.get(hud_url + "/api/state", headers=hud_headers).raise_for_status().json()
             assert len(hud_state["items"]) >= 10
             assert any(c["id"] == SYSTEM_VERIFY_CONV_ID for c in hud_state["conversations"])
             image_calls = [item for item in hud_state["items"] if item["tool"] == "view_image" and item["status"] == "done"]
@@ -1948,7 +1966,7 @@ def main():
             assert any(item["result_summary"].startswith("裁剪图像 1 × 1") and item["target_path"].endswith("crop.png") for item in image_calls)
 
             def read_event_state():
-                with client.stream("GET", hud_url + "/events", timeout=5) as stream:
+                with client.stream("GET", hud_url + "/events", headers=hud_headers, timeout=5) as stream:
                     first_line = next(stream.raise_for_status().iter_lines())
                     assert first_line.startswith("data: "), first_line
                     event = json.loads(first_line[6:])

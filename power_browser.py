@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
-import ipaddress
 import json
 import os
 import re
@@ -30,7 +29,8 @@ import win32job
 from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Image
 
-from power_http import _validate_public_url
+from browser_policy import BrowserPolicy, BrowserTransport, ProtectedDestination
+from settings import load_config
 
 
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -99,36 +99,7 @@ def _sanitize_url(value: str) -> str:
 
 
 def _validate_browser_url(url: str) -> str:
-    if not isinstance(url, str) or not url or "\\" in url or any(ord(char) < 32 or ord(char) == 127 for char in url):
-        raise ToolError("Use a valid HTTP or HTTPS URL.")
-    try:
-        parsed = urlsplit(url)
-        host = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        raise ToolError("Use a valid HTTP or HTTPS URL.") from None
-    if parsed.scheme not in {"http", "https"} or not host or parsed.username is not None or parsed.password is not None:
-        raise ToolError("Only HTTP and HTTPS URLs without embedded credentials are allowed.")
-    if port is not None and not 1 <= port <= 65535:
-        raise ToolError("The URL port must be between 1 and 65535.")
-    normalized_host = host.casefold().rstrip(".")
-    if normalized_host in {"127.0.0.1", "localhost", "::1"}:
-        if parsed.scheme != "http":
-            raise ToolError("Local development URLs must use HTTP on loopback.")
-        return url
-    if normalized_host.endswith((".localhost", ".local", ".internal")):
-        raise ToolError("Only exact loopback hosts or public Internet destinations are allowed.")
-    try:
-        address = ipaddress.ip_address(normalized_host)
-    except ValueError:
-        address = None
-    if address is not None and (address.is_loopback or address.is_private or address.is_link_local or not address.is_global):
-        raise ToolError("Private, loopback, link-local, and reserved network destinations are blocked.")
-    try:
-        _validate_public_url(url)
-    except ToolError as error:
-        raise ToolError(f"Browser URL rejected: {error}") from None
-    return url
+    return BrowserPolicy(load_config()).validate(url)
 
 
 def _browser_candidates() -> list[tuple[str, Path]]:
@@ -165,7 +136,7 @@ def detect_browser() -> dict:
         if name in found:
             continue
         try:
-            if path.is_file():
+            if path.is_file() and path.resolve().name.casefold() == {"edge": "msedge.exe", "chrome": "chrome.exe"}[name]:
                 found[name] = str(path.absolute())
         except OSError:
             continue
@@ -338,7 +309,7 @@ class WebSocketClient:
                 first, second = header
                 fin = bool(first & 0x80)
                 opcode = first & 0x0F
-                if first & 0x70 or not fin and opcode >= 0x8 or opcode >= 0x8 and len(second) > 125:
+                if first & 0x70 or (opcode >= 0x8 and (not fin or (second & 0x7F) > 125)):
                     raise ToolError("Chromium sent an invalid WebSocket frame.")
                 masked = bool(second & 0x80)
                 length = second & 0x7F
@@ -494,6 +465,8 @@ class _BrowserSession:
     process: subprocess.Popen
     handle: Any
     websocket: WebSocketClient
+    transport: BrowserTransport | None = None
+    devtools_port: int = 0
     console: deque = field(default_factory=lambda: deque(maxlen=200))
     network: deque = field(default_factory=lambda: deque(maxlen=200))
     requests: dict[str, dict] = field(default_factory=dict)
@@ -519,6 +492,7 @@ class BrowserManager:
         self._on_event = on_event
         self._lock = threading.RLock()
         self._sessions: dict[str, _BrowserSession] = {}
+        self.policy = BrowserPolicy(load_config())
 
     def _emit(self, state: dict) -> None:
         if self._on_event is None:
@@ -543,16 +517,25 @@ class BrowserManager:
             f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
             "--disable-sync", "--disable-background-networking",
         ]
+        transport = BrowserTransport(self.policy) if self.policy.enabled else None
+        if transport:
+            argv.extend([
+                f"--proxy-server=socks5://127.0.0.1:{transport.port}", "--proxy-bypass-list=<-loopback>",
+                "--disable-quic", "--disable-http2", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ])
         if headless:
             argv.extend(["--headless=new", "--window-size=1280,800"])
         argv.append("about:blank")
         process = None
         handle = None
+        websocket = None
+        port = 0
         try:
             process, handle = _launch_isolated(argv, profile)
             for stream in (process.stdout, process.stderr):
                 threading.Thread(target=self._read_browser_log, args=(stream,), daemon=True).start()
             port, page_url = self._wait_devtools(profile, process)
+            self.policy.runtime_ports.add(port)
             if page_url is None:
                 targets = self._targets(port)
                 page = next((item for item in targets if item.get("type") == "page"), None)
@@ -560,13 +543,15 @@ class BrowserManager:
                     raise ToolError("Chromium did not expose a page target.")
                 page_url = page["webSocketDebuggerUrl"]
             websocket = WebSocketClient(page_url, lambda message: self._on_cdp(session_id, message))
-            session = _BrowserSession(session_id, profile, process, handle, websocket)
+            session = _BrowserSession(session_id, profile, process, handle, websocket, transport, port)
             websocket.call("Page.enable")
             websocket.call("Runtime.enable")
             websocket.call("Log.enable")
             websocket.call("Network.enable")
             return session
         except BaseException:
+            if websocket is not None:
+                websocket.close()
             if handle is not None:
                 with suppress(pywintypes.error, OSError):
                     win32job.TerminateJobObject(handle, 1)
@@ -577,6 +562,9 @@ class BrowserManager:
                     process.wait(timeout=5)
             with suppress(OSError):
                 shutil.rmtree(profile)
+            if transport:
+                transport.close()
+            self.policy.runtime_ports.discard(port)
             raise
 
     @staticmethod
@@ -701,21 +689,44 @@ class BrowserManager:
                 return session
             if session is not None:
                 self._sessions.pop(session_id, None)
+                self._stop_session(session, remove_profile=True)
             session = self._new_session(session_id, headless)
             self._sessions[session_id] = session
             self._emit(session.summary())
             return session
 
+    def _guard_frames(self, session: _BrowserSession) -> None:
+        if not self.policy.enabled:
+            return
+        if session.transport is None or session.transport.blocked.is_set():
+            raise ProtectedDestination("This browser session attempted to reach a protected destination.")
+        tree = session.websocket.call("Page.getFrameTree").get("frameTree")
+        if not tree:
+            raise ToolError("Could not verify the active browser frames.")
+        pending = [tree]
+        while pending:
+            node = pending.pop()
+            frame = node["frame"]
+            url = frame.get("unreachableUrl") or frame.get("url", "")
+            if url not in ("about:blank", "about:srcdoc"):
+                if url.startswith("blob:"):
+                    url = url[5:]
+                self.policy.validate(url, resolve=False)
+            pending.extend(node.get("childFrames", []))
+
     def _navigate(self, session: _BrowserSession, url: str | None, wait_ms: int) -> None:
         if url is None:
             return
-        _validate_browser_url(url)
+        self.policy.validate(url)
+        if session.transport:
+            session.transport.blocked.clear()
         result = session.websocket.call("Page.navigate", {"url": url})
         if result.get("errorText"):
             raise ToolError(f"Browser navigation failed: {result['errorText']}")
         wait_ms = min(max(int(wait_ms), 0), 10000)
         deadline = time.monotonic() + max(5.0, wait_ms / 1000 + 2.0)
         while time.monotonic() < deadline:
+            self._guard_frames(session)
             try:
                 ready = session.websocket.call("Runtime.evaluate", {"expression": "document.readyState", "returnByValue": True}, timeout=2)
                 if ready.get("result", {}).get("value") == "complete":
@@ -727,7 +738,9 @@ class BrowserManager:
             time.sleep(wait_ms / 1000)
 
     def _raw_snapshot(self, session: _BrowserSession) -> dict:
+        self._guard_frames(session)
         response = session.websocket.call("Runtime.evaluate", {"expression": _SNAPSHOT_SCRIPT, "returnByValue": True, "awaitPromise": True})
+        self._guard_frames(session)
         if "exceptionDetails" in response:
             raise ToolError("The page rejected the read-only browser snapshot script.")
         value = response.get("result", {}).get("value")
@@ -778,12 +791,13 @@ class BrowserManager:
             raise ToolError("Provide a valid CSS selector.")
         return selector
 
-    @staticmethod
-    def _evaluate(session: _BrowserSession, expression: str, argument: Any = None) -> Any:
+    def _evaluate(self, session: _BrowserSession, expression: str, argument: Any = None) -> Any:
+        self._guard_frames(session)
         params: dict[str, Any] = {"expression": expression, "returnByValue": True, "awaitPromise": True}
         if argument is not None:
             params["expression"] = f"({expression})({json.dumps(argument, ensure_ascii=False, separators=(',', ':'))})"
         response = session.websocket.call("Runtime.evaluate", params)
+        self._guard_frames(session)
         if "exceptionDetails" in response:
             details = response["exceptionDetails"]
             raise ToolError(f"Browser action failed: {details.get('text', 'JavaScript exception')}")
@@ -808,6 +822,7 @@ class BrowserManager:
         else:
             raise ToolError("Unsupported key name.")
         base = {"key": key, "code": code, "windowsVirtualKeyCode": virtual, "nativeVirtualKeyCode": virtual}
+        self._guard_frames(session)
         session.websocket.call("Input.dispatchKeyEvent", {**base, "type": "rawKeyDown" if not text else "keyDown", **({"text": text} if text else {})})
         if text:
             session.websocket.call("Input.dispatchKeyEvent", {**base, "type": "char", "text": text})
@@ -824,8 +839,11 @@ class BrowserManager:
             return {"sessions": [session.summary() for session in sessions], "count": len(sessions)}
         if action not in {"open_snapshot", "snapshot", "console_network", "screenshot"}:
             raise ToolError("Unsupported browser inspection action.")
+        if url is not None:
+            self.policy.validate(url)
         session = self._ensure_session(session_id, headless)
         self._navigate(session, url, wait_ms)
+        self._guard_frames(session)
         if action == "console_network":
             with self._lock:
                 console = list(session.console)
@@ -871,6 +889,7 @@ class BrowserManager:
         if action not in {"click", "type", "press", "select", "scroll"}:
             raise ToolError("Unsupported browser action.")
         session = self._ensure_session(session_id, True)
+        self._guard_frames(session)
         target = self._selector(session, ref, selector)
         with self._lock:
             previous_errors = len(session.errors)
@@ -945,6 +964,9 @@ class BrowserManager:
             session.process.wait(timeout=5)
         with suppress(pywintypes.error, OSError):
             session.handle.Close()
+        if session.transport:
+            session.transport.close()
+        self.policy.runtime_ports.discard(session.devtools_port)
         if remove_profile:
             with suppress(OSError):
                 shutil.rmtree(session.profile)

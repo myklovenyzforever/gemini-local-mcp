@@ -2,10 +2,44 @@
 
 All notable changes to `gemini-local-mcp` are documented in this file.
 
+## [v2.2.0] - 2026-12-10
+
+### Highlights
+**Antigravity (AGY) Workbench UI Redesign, Deep Zero-Risk Security Hardening, Decoupled Operations & Full-Stack Stabilization** — a comprehensive 5-wave reliability, security, and visual overhaul of `gemini-local-mcp`, refactoring the HUD into modular `hud_assets/` with an authentic **Antigravity (AGY) Obsidian-Graphite Dark / Alabaster Light** precision IDE design, hardening browser/desktop/file-handle/worktree isolation boundaries, eliminating restart SSE dropouts and Office/Diff/pagination edge bugs, decoupling local/identity/tunnel operations with Windows Job Object log rotation, and shipping **65 new specialized regression tests** (`verify_wave1.py`–`verify_wave5_frontend.py` + `verify_hud_ui.js`).
+
+### Visual & Frontend Upgrades (Antigravity AGY Style)
+- **Antigravity (AGY) Precision IDE Redesign (`hud_assets/index.html`, `hud_assets/theme.css`, `hud_assets/app.js`)**:
+  - Extracted the embedded HUD into modular `hud_assets/` (assembled seamlessly into `MONITOR_HTML` for PiP compatibility) and redesigned both **AGY Dark** (`#0D0F14` obsidian canvas, `#161A23` elevated cards, `1px` translucent borders, luminous sky-indigo accents) and **AGY Light** (`#F6F7FA` canvas, `#FFFFFF` crisp cards, subtle mounted `--aura` ambient top glow) with sharp `6px/8px` IDE radii, `JetBrains Mono` / `Cascadia Code` tabular metrics, sleek `2.5px` left status rails, geometric indigo prism favicon, and Win32 DWM titlebar Dark/Light sync.
+  - Replaced `innerHTML` full-tree rebuilds with keyed DOM reconciliation (`syncKeyed` + `requestAnimationFrame` coalescing), guaranteeing zero IME composition, caret, or scroll interruption under live SSE bursts.
+  - Added single-line collapsed task progress (`当前步骤 · N/M`), per-conversation prompt composers (`引用失败检查` · `引用当前差异` · `一键生成交接摘要`), narrow-rail (`<=520px`) default Unified Diff with explicit reload button (`#ideReloadBtn`), ellipsis-safe `.turn-title` headers that never clip `<select>` at `360px`, immediate first-open Checkpoint Diff rendering, and awaited PiP error reporting.
+- **Self-Healing Loopback SSE & Strict HUD Auth (`activity_monitor.py`, `hud_assets/app.js`)**:
+  - Hardened loopback `Host` / `Origin` / `Sec-Fetch-Site` enforcement and per-port `HttpOnly; SameSite=Strict` HMAC session cookies (`hud_session_<port>`) on `/api/state` and `/events`, while keeping `/api/health` minimal.
+  - `GET /api/state` authenticated with `X-HUD-Token` automatically re-issues a fresh session cookie after MCP restarts, allowing open HUD tabs to clear the offline banner and seamlessly reconnect `/events` without manual reload.
+- **3:1 Companion Docking & Offline Deliverable Previews (`power_dock.py`, `power_artifacts.py`, `artifact_renderers.py`)**:
+  - Anchors `3:1` docking to `Gemini.exe`'s current monitor (fixing multi-monitor jumps), verifies HUD window identity, pauses magnetic following cleanly upon manual resize/maximize/snap with 1-click resume, and reports honest clamped ratios (`effective_ratio`, `hud_width_px`).
+  - Lock-free single-flight Office PDF preview pipeline with explicit `force=True` cache invalidation on "刷新预览", pure-Python offline Mermaid SVG & LaTeX MathML renderers, tiered CSP (`script-src 'none'` on static previews), and safe same-directory `.css`/`.js`/image inlining for multi-file HTML previews without weakening `sandbox allow-scripts; default-src 'none'`.
+
+### Deep Security & Backend Hardening
+- **Protected Client, Browser, Desktop & Handle Isolation (`protected_windows.py`, `browser_policy.py`, `power_desktop.py`, `power_windows.py`, `drive_files.py`, `settings.py`)**:
+  - Added local SOCKS5 browser policy proxy (`<-loopback>` + remote DNS + TLS/HTTP inspection) blocking protected account origins (`gemini.google.com`, `accounts.google.com`, `aistudio.google.com`, `claude.ai`) and local control ports across redirects, JS navigations, and iframes.
+  - Defaulted Win32 UIA desktop control (`desktop_enabled`) to `False`, added Win32 pre-UIA ownership filtering and HWND/PID/TTL-bound refs, and masked protected window rectangles in full-screen captures.
+  - Hardened `ScopedFiles` with mandatory protected directories (including `Google\Gemini\User Data` and `GeminiLocalMcp`), ancestor directory pinning (`FILE_READ_ATTRIBUTES | FILE_TRAVERSE`) blocking rename races, unified `open_checked()` / `read_bounded()` across helper modules, and pre-replace file-state re-verification across `drive_files.py`, `power_plans.py`, and `power_checkpoints.py`.
+  - Enforced empty `-c core.hooksPath=...` and blocked `core.hooksPath` in `.git/config` for `worktree_code` subagents (`power_subagents.py`), added transactional `apply_settings` rollback notes (`power_tools.py`), extended `check_protected_command()` to block PowerShell `-EncodedCommand` / split `.private` obfuscation, and documented command filtering honestly as an anti-accident guardrail.
+- **Streaming Budgets, Checkpoints & Pagination Stability (`drive_files.py`, `power_documents.py`, `power_checkpoints.py`, `power_code_intel.py`, `power_subagents.py`)**:
+  - Added cross-process named mutex and durable blob → atomic `index.json` → orphan-GC commit ordering for checkpoints, plus `32 MiB / 200 files` tree-snapshot memory budgets and cross-drive `move_path` rollback on source-delete failure.
+  - Fixed non-advancing cursors on oversized CSV/XLSX (`byte_offset` / `next_byte_offset` / `resumable=False`), added PDF `page_char_offset` single-page continuation, bounded first-line reads in `read_text`, propagated `_run_limited_ex` truncation to `code_intel`, and aligned `checkpoint_inspect`/`checkpoint_revert` across all 4 tool profiles (`53/54` tools, `31` read-only).
+
+### Operations, OAuth & System Tray
+- **Decoupled 3-Subsystem Operations & Safe Log Rotation (`manage.ps1`, `service_logs.py`, `scripts/init-config.ps1`, `tray_host.py`, `connected_app_oauth.py`)**:
+  - Decoupled `本地工作台` (`mcp` + `HUD` + `tray`), `身份服务` (`identity`), and `公网隧道` (`tunnel`) so healthy local services stay up if external tunnel/identity degrades; added corrupted `config.json` fallback discovery by install path, `.private`/Keycloak ACL checks in `doctor`, and granular `-ResetScope` / `-RotateIdentity` flags in `init-config.ps1`.
+  - Added `service_logs.py` with Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` tree cleanup and lock-safe `5 MiB × 3` log rotation that never truncates active logs when renamed files are held open by a viewer.
+  - Reorganized `tray_host.py` into clean submenus with Explorer-restart `TaskbarCreated` icon recovery and exception-guarded `_drain_notifications()`.
+  - Fixed RFC 7009 OAuth `/revoke` compatibility with `mcp` SDK for `none` and `client_secret_basic` clients (`RevocationClientAuthenticator`) and wired upstream Keycloak revocation + end-to-end refresh/revocation checks in `verify_oauth.py`.
+
 ## [v2.1.0] - 2026-12-07
 
 ### Highlights
-**Seamless `3:1` Gemini Companion Workbench, Material-3 Visual Redesign & Built-in Local IDE Suite** — making `Gemini.exe` and the local workbench behave like a single unified desktop IDE with **0.0% Google ban/BotGuard risk** (100% pure OS Win32 window-frame geometry, zero CDP, zero DOM injection, zero synthetic clicks). Opening official `Gemini.exe` now automatically launches and snaps the redesigned workbench beside it at **`3 : 1` (`75%` Gemini : `25%` Workbench)**, complete with a **pinned right-aligned `25%–80%` ratio slider**, **built-in File Tree & 512 KiB Quick Editor**, **Integrated PowerShell Terminal**, **1-Click Prompt Context Composer**, and a **32-bit transparent supersampled Gemini Sparkle System Tray icon**.
+**Seamless `3:1` Gemini Companion Workbench, Material-3 Visual Redesign & Built-in Local IDE Suite** — making `Gemini.exe` and the local workbench behave like a single unified desktop IDE through Win32 top-level window positioning and DWM frame measurements. Opening official `Gemini.exe` now automatically launches and snaps the redesigned workbench beside it at **`3 : 1` (`75%` Gemini : `25%` Workbench)**, complete with a **pinned right-aligned `25%–80%` ratio slider**, **built-in File Tree & 512 KiB Quick Editor**, **Integrated PowerShell Terminal**, **1-Click Prompt Context Composer**, and a **32-bit transparent supersampled Gemini Sparkle System Tray icon**.
 
 ### Added & Improved
 - **Automatic `3:1` Dual-Window Magnetic Companion & Bounded Ratio Slider (`power_dock.py`, `activity_monitor.py`, `tray_host.py`)**:

@@ -84,6 +84,16 @@ class BasicHeaderClientAuthenticator(ClientAuthenticator):
         return await super().authenticate_request(request)
 
 
+class RevocationClientAuthenticator(BasicHeaderClientAuthenticator):
+    async def authenticate_request(self, request: Request) -> OAuthClientInformationFull:
+        client = await super().authenticate_request(request)
+        form = await request.form()
+        if "client_secret" not in form:
+            # The SDK's RevocationRequest requires this key even for public and Basic clients.
+            request._form = FormData([*form.multi_items(), ("client_secret", "")])
+        return client
+
+
 class ConnectedAppOAuthProxy(OAuthProxy):
     def __init__(self, *, gemini_client_id: str | None = None, **kwargs):
         super().__init__(**kwargs)
@@ -168,7 +178,7 @@ class ConnectedAppOAuthProxy(OAuthProxy):
 
         token = TokenHandler(self, BasicHeaderClientAuthenticator(self, self.gemini_client_id))
         revocation = RevocationProvider(self)
-        revoke = RevocationHandler(revocation, BasicHeaderClientAuthenticator(revocation, self.gemini_client_id))
+        revoke = RevocationHandler(revocation, RevocationClientAuthenticator(revocation, self.gemini_client_id))
 
         async def exchange_token(request: Request):
             response = await token.handle(request)

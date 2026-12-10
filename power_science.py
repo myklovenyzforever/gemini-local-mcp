@@ -452,9 +452,11 @@ def science_connector(
                 data = generated.read_bytes()
                 _validate_graph_file(filename, data, graph_format)
                 destination = export_root / filename
-                with files.staged_file(str(destination), overwrite=True) as (_, stream):
+                checkpoint = {}
+                with files.staged_file(str(destination), overwrite=True, checkpoint=checkpoint) as (_, stream):
                     stream.write(data)
                 exported.append({
+                    "checkpoint": checkpoint,
                     "name": str(entry.get("name", "")),
                     "path": files.display_path(destination),
                     "bytes_written": len(data),

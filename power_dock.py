@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -43,9 +44,9 @@ LAYOUT_PRESETS = {
 }
 DEFAULT_PRESET = "left_75"
 HUD_TITLE = "Gemini MCP 实时工作台"
-HUD_TITLE_PREFIX = re.compile(r"^(?:\(\d+\)\s*)?Gemini MCP 实时工作台\b")
 HUD_BROWSERS = {"msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe", "firefox.exe"}
-HUD_EDITORS = {"antigravity.exe", "code.exe"}
+COMPANION_BACKOFF = (2.0, 5.0, 12.0)
+GEOMETRY_TOLERANCE = 8
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -209,23 +210,28 @@ def find_gemini_window() -> int | None:
     return fallback
 
 
-def find_hud_window() -> int | None:
-    fallback = None
+def find_hud_window(instance_title: str, gemini_hwnd: int | None) -> int | None:
+    matches = []
     for hwnd in _top_level_windows():
         with suppress(*WINDOW_ERRORS):
-            if not _available_window(hwnd):
+            if hwnd == gemini_hwnd or not _available_window(hwnd):
                 continue
-            title = win32gui.GetWindowText(hwnd)
-            if HUD_TITLE not in title:
-                continue
-            exe = _window_exe(hwnd)
-            if exe in HUD_EDITORS:
-                continue
-            if HUD_TITLE_PREFIX.match(title):
-                return hwnd
-            if exe in HUD_BROWSERS and fallback is None:
-                fallback = hwnd
-    return fallback
+            title = re.sub(r"^\(\d+\)\s*", "", win32gui.GetWindowText(hwnd))
+            if title.startswith(instance_title) and _window_exe(hwnd) in HUD_BROWSERS:
+                matches.append(hwnd)
+    if len(matches) > 1:
+        raise ToolError("找到多个本实例工作台窗口，请选择并保留一个窗口后重试。")
+    return next(iter(matches), None)
+
+
+def _set_dwm_attribute(hwnd: int, attribute: int, value: int) -> bool:
+    with suppress(AttributeError, OSError):
+        setter = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        setter.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+        setter.restype = ctypes.c_long
+        data = wintypes.DWORD(value)
+        return setter(hwnd, attribute, ctypes.byref(data), ctypes.sizeof(data)) == 0
+    return False
 
 
 def find_gemini_executable() -> Path | None:
@@ -310,6 +316,7 @@ class WindowDockManager:
         _enable_dpi_awareness()
         self._prefs_path = storage_dir / "dock-prefs.json" if storage_dir is not None else None
         self._monitor_port = monitor_port
+        self.hud_title = f"{HUD_TITLE} [{secrets.token_hex(6)}]"
         self._lock = threading.Lock()
         self._actions = threading.RLock()
         self._closed = threading.Event()
@@ -323,6 +330,13 @@ class WindowDockManager:
         self._auto_companion = True
         self._companion_monitor_enabled = False
         self._companion_seen_gemini: int | None = None
+        self._launch_gemini: int | None = None
+        self._launch_attempts = 0
+        self._retry_after = 0.0
+        self._launch_process: subprocess.Popen | None = None
+        self._follow_paused_reason = ""
+        self._placed_rects: tuple[Rect, ...] = ()
+        self._theme_dark: bool | None = None
         self._docked = False
         self._pair: WindowPair | None = None
         self._last_iconic = (False, False)
@@ -399,15 +413,33 @@ class WindowDockManager:
 
     def snapshot(self) -> dict[str, Any]:
         gemini = find_gemini_window()
-        hud = find_hud_window()
+        hud = None
+        identity_error = ""
+        try:
+            hud = find_hud_window(self.hud_title, gemini)
+        except ToolError as error:
+            identity_error = str(error)
         installed = find_gemini_executable() is not None
         with self._lock:
+            effective_ratio = hud_width = None
+            clamped = False
+            if gemini or hud:
+                with suppress(*WINDOW_ERRORS):
+                    work = _work_area(gemini or hud)
+                    width = work[2] - work[0]
+                    if width > 0:
+                        left, right = compute_split_rects(work, ratio=self._ratio)
+                        effective_ratio, hud_width = left[2] / width, right[2]
+                        clamped = left[2] != round(width * self._ratio)
             return {
                 "docked": self._docked and gemini is not None and hud is not None,
                 "magnetic_follow": self._magnetic_follow,
                 "auto_companion": self._auto_companion,
                 "preset": self._preset,
                 "ratio": round(self._ratio, 2),
+                "effective_ratio": effective_ratio, "clamped": clamped, "hud_width_px": hud_width,
+                "follow_paused": bool(self._follow_paused_reason),
+                "follow_paused_reason": self._follow_paused_reason or None,
                 "min_ratio": MIN_RATIO,
                 "max_ratio": MAX_RATIO,
                 "default_ratio": DEFAULT_RATIO,
@@ -416,7 +448,7 @@ class WindowDockManager:
                 "hud_found": hud is not None,
                 "gemini_installed": installed,
                 "presets": [{"id": key, "label": value["label"]} for key, value in LAYOUT_PRESETS.items()],
-                "last_error": self._last_error,
+                "last_error": identity_error or self._last_error,
             }
 
     def _publish(self) -> dict[str, Any]:
@@ -439,16 +471,19 @@ class WindowDockManager:
             self._closed.wait(min(interval, remaining))
         return None
 
-    def _launch(self, args: list[str], name: str) -> None:
+    def _launch(self, args: list[str], name: str) -> subprocess.Popen:
         if self._closed.is_set():
             raise ToolError("双窗贴靠服务已关闭。")
         try:
-            subprocess.Popen(args, creationflags=subprocess.DETACHED_PROCESS, close_fds=True)
+            return subprocess.Popen(args, creationflags=subprocess.DETACHED_PROCESS, close_fds=True)
         except OSError:
             raise ToolError(f"无法打开{name}，请手动打开后重试。") from None
 
     def _resolve_pair(self, auto_launch: bool, companion_gemini: int | None = None) -> WindowPair | None:
-        gemini, hud = find_gemini_window(), find_hud_window()
+        gemini = find_gemini_window()
+        def find_hud():
+            return find_hud_window(self.hud_title, gemini)
+        hud = find_hud()
         if companion_gemini is not None and (gemini != companion_gemini or win32gui.IsIconic(gemini)):
             self._companion_seen_gemini = None
             return None
@@ -467,8 +502,21 @@ class WindowDockManager:
                 raise ToolError("找不到 Chrome 或 Edge，请手动打开 Gemini MCP 实时工作台。")
             with self._lock:
                 port = self._monitor_port
-            self._launch([str(browser), f"--app=http://127.0.0.1:{port}/", "--window-size=1280,820"], "实时工作台")
-            hud = self._wait_for_window(find_hud_window, 6.0, 0.2)
+            if self._launch_gemini != gemini:
+                self._reset_launch(gemini)
+            if self._launch_process is None or self._launch_process.poll() is not None:
+                if companion_gemini is not None and not self._can_retry_launch():
+                    return None
+                self._launch_attempts += 1
+                try:
+                    self._launch_process = self._launch(
+                        [str(browser), f"--app=http://127.0.0.1:{port}/", "--window-size=1280,820"], "实时工作台")
+                    hud = self._wait_for_window(find_hud, 6.0, 0.2)
+                finally:
+                    delay = COMPANION_BACKOFF[min(self._launch_attempts, len(COMPANION_BACKOFF)) - 1]
+                    self._retry_after = time.monotonic() + delay
+            elif companion_gemini is None:
+                hud = self._wait_for_window(find_hud, 6.0, 0.2)
             if hud is None:
                 raise ToolError("等待实时工作台窗口超时，请打开工作台后重试。")
         if companion_gemini is not None:
@@ -488,11 +536,36 @@ class WindowDockManager:
                     raise ToolError("等待 Gemini 桌面窗口超时，请打开 Gemini 后重试。")
         return gemini, hud
 
+    def _reset_launch(self, gemini: int | None) -> None:
+        self._launch_gemini = gemini
+        self._launch_attempts = 0
+        self._retry_after = 0.0
+        self._launch_process = None
+
+    def _can_retry_launch(self) -> bool:
+        return (self._launch_attempts < len(COMPANION_BACKOFF) and time.monotonic() >= self._retry_after
+                and (self._launch_process is None or self._launch_process.poll() is not None))
+
+    def apply_hud_titlebar_theme(self, dark: bool) -> bool:
+        if type(dark) is not bool:
+            raise ToolError("dark 必须是布尔值。")
+        with self._actions:
+            self._theme_dark = dark
+            gemini = find_gemini_window()
+            hud = find_hud_window(self.hud_title, gemini)
+            if not hud or hud == gemini:
+                return False
+            immersive = _set_dwm_attribute(hud, 20, int(dark)) or _set_dwm_attribute(hud, 19, int(dark))
+            caption = _set_dwm_attribute(hud, 35, 0x141313 if dark else 0xFFFFFF)
+            return immersive or caption
+
     def _place_pair(self, pair: WindowPair, ratio: float, side: str) -> None:
         if self._closed.is_set():
             raise ToolError("双窗贴靠服务已关闭。")
         gemini, hud = pair
-        targets = compute_split_rects(_work_area(hud or gemini), ratio=ratio, gemini_side=side)
+        if find_gemini_window() != gemini or find_hud_window(self.hud_title, gemini) != hud:
+            raise ToolError("双窗身份已改变，请重新并排合体。")
+        targets = compute_split_rects(_work_area(gemini or hud), ratio=ratio, gemini_side=side)
         flags = win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
         for hwnd, target in zip(pair, targets):
             if win32gui.IsIconic(hwnd):
@@ -507,6 +580,9 @@ class WindowDockManager:
                 win32gui.SetWindowPos(hwnd, 0, *adjusted, flags)
         for hwnd in (pair[::-1] if win32gui.GetForegroundWindow() == gemini else pair):
             _raise_window(hwnd, show=True)
+        self._placed_rects = tuple(win32gui.GetWindowRect(hwnd) for hwnd in pair)
+        if self._theme_dark is not None:
+            self.apply_hud_titlebar_theme(self._theme_dark)
 
     def _set_pair(self, pair: WindowPair | None, ratio: float, side: str, follow: bool) -> None:
         if pair is not None and follow:
@@ -519,6 +595,7 @@ class WindowDockManager:
             self._ratio, self._gemini_side = ratio, side
             self._preset = _preset_for(ratio, side)
             self._magnetic_follow = follow
+            self._follow_paused_reason = ""
             self._last_error = ""
             if pair is not None:
                 self._companion_seen_gemini = pair[0]
@@ -542,10 +619,13 @@ class WindowDockManager:
         self, action: str, *, preset: str | None = None, ratio: float | None = None,
         gemini_side: str | None = None, magnetic_follow: bool | None = None,
         auto_launch: bool = True, resnap: bool = True, auto_companion: bool | None = None,
-        _companion_gemini: int | None = None,
+        dark: bool | None = None, _companion_gemini: int | None = None,
     ) -> dict[str, Any]:
         if action == "status":
             return self.snapshot()
+        if action == "set_theme":
+            applied = self.apply_hud_titlebar_theme(dark)
+            return {**self.snapshot(), "theme_applied": applied}
         with self._actions:
             try:
                 if self._closed.is_set():
@@ -588,17 +668,21 @@ class WindowDockManager:
                     with self._lock:
                         self._ratio, self._gemini_side = width_ratio, side
                         self._preset = _preset_for(width_ratio, side)
-                    gemini, hud = find_gemini_window(), find_hud_window()
+                    gemini = find_gemini_window()
+                    hud = find_hud_window(self.hud_title, gemini)
                     if gemini is None or hud is None:
                         pair = None
                     elif pair is not None or resnap:
                         pair = (gemini, hud)
                         self._place_pair(pair, width_ratio, side)
-                elif action == "set_follow":
-                    follow = bool(magnetic_follow)
+                elif action in ("set_follow", "resume_follow"):
+                    follow = action == "resume_follow" or bool(magnetic_follow)
                     if follow:
-                        gemini, hud = find_gemini_window(), find_hud_window()
+                        gemini = find_gemini_window()
+                        hud = find_hud_window(self.hud_title, gemini)
                         pair = (gemini, hud) if gemini is not None and hud is not None else None
+                        if pair:
+                            self._place_pair(pair, width_ratio, side)
                 elif action == "undock":
                     pair, follow = None, False
                 else:
@@ -622,15 +706,32 @@ class WindowDockManager:
         with self._lock:
             self._pair = None
             self._docked = False
+            self._follow_paused_reason = ""
             self._last_error = error
         self._publish()
 
     def _watch_pair(self, pair: WindowPair, ratio: float, side: str) -> None:
-        if not all(_available_window(hwnd) for hwnd in pair):
+        if (find_gemini_window() != pair[0] or find_hud_window(self.hud_title, pair[0]) != pair[1]
+                or not all(_available_window(hwnd) for hwnd in pair)):
             self._lose_pair()
             return
 
         iconic = tuple(bool(win32gui.IsIconic(hwnd)) for hwnd in pair)
+        if self._follow_paused_reason:
+            return
+        reason = ""
+        if any(not minimized and _is_zoomed(hwnd) for hwnd, minimized in zip(pair, iconic)):
+            reason = "maximized"
+        elif not any(iconic) and not any(self._last_iconic):
+            for hwnd, expected in zip(pair, self._placed_rects):
+                if any(abs(a - b) > GEOMETRY_TOLERANCE for a, b in zip(win32gui.GetWindowRect(hwnd), expected)):
+                    reason = "geometry_changed"
+                    break
+        if reason:
+            with self._lock:
+                self._follow_paused_reason = reason
+            self._publish()
+            return
         if self._last_iconic == (True, True) and iconic != (True, True):
             # Placement restores any still-minimized partner before measuring its frame.
             self._place_pair(pair, ratio, side)
@@ -658,11 +759,15 @@ class WindowDockManager:
         gemini = find_gemini_window()
         if gemini is None:
             self._companion_seen_gemini = None
+            self._reset_launch(None)
             return
         if gemini == self._companion_seen_gemini or win32gui.IsIconic(gemini):
             return
-        self._companion_seen_gemini = gemini
-        if self._closed.wait(0.3):
+        if self._launch_gemini != gemini:
+            self._reset_launch(gemini)
+            if self._closed.wait(0.3):
+                return
+        if not find_hud_window(self.hud_title, gemini) and not self._can_retry_launch():
             return
         if find_gemini_window() != gemini or win32gui.IsIconic(gemini):
             self._companion_seen_gemini = None

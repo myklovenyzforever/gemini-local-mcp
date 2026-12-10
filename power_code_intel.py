@@ -7,13 +7,15 @@ import os
 import re
 import shutil
 import stat
+from collections import defaultdict
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 
 from fastmcp.exceptions import ToolError
 
 from drive_files import DEFAULT_IGNORED_DIRS, REPARSE, ScopedFiles
-from power_subagents import _run_limited
+from power_subagents import _run_limited, _run_limited_ex
 
 
 _CODE_SUFFIXES = {".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".cs"}
@@ -32,10 +34,6 @@ def _validate_symbol(symbol: str) -> str:
     if not (symbol[0].isalpha() or symbol[0] in "_$") or not all(character.isalnum() or character in "_$" for character in symbol[1:]):
         raise ToolError("symbol must be an identifier such as my_function, MyClass, or $value.")
     return symbol
-
-
-def _word_character(character: str) -> bool:
-    return bool(character) and (character.isalnum() or character in "_$")
 
 
 def _line_symbol(text: str, suffix: str) -> str:
@@ -64,16 +62,17 @@ def _line_symbol(text: str, suffix: str) -> str:
 
 def _symbol_from_line(files: ScopedFiles, path: str, line: int) -> str:
     target = files.file_path(path)
-    if target.stat().st_size > 2 * 1024 * 1024:
-        raise ToolError("Cursor symbol extraction accepts files up to 2 MiB.")
+    if type(line) is not int or line < 1:
+        raise ToolError("line must identify an existing 1-based source line.")
     try:
-        text = target.read_text(encoding="utf-8-sig")
+        with files.open_checked(target) as stream:
+            selected = next(islice(stream, line - 1, line), None)
+            if selected is None:
+                raise ToolError("line must identify an existing 1-based source line.")
+            text = selected.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise ToolError("Cursor symbol extraction requires a UTF-8 file.") from None
-    lines = text.splitlines()
-    if type(line) is not int or not 1 <= line <= len(lines):
-        raise ToolError("line must identify an existing 1-based source line.")
-    return _validate_symbol(_line_symbol(lines[line - 1], target.suffix.lower()))
+    return _validate_symbol(_line_symbol(text, target.suffix.lower()))
 
 
 def _find_git_root(files: ScopedFiles, start: Path) -> Path | None:
@@ -158,6 +157,7 @@ def _parse_rg_matches(files: ScopedFiles, root: Path, output: bytes, symbol: str
         matches.append({
             "path": files.display_path(target), "line": int(data.get("line_number", 1)),
             "column": position + 1, "text": text[:500], "_target": target,
+            "_offset": data.get("absolute_offset"),
         })
         if len(matches) >= 200:
             break
@@ -166,7 +166,7 @@ def _parse_rg_matches(files: ScopedFiles, root: Path, output: bytes, symbol: str
 
 def _python_fallback(files: ScopedFiles, root: Path, symbol: str, *, references: bool) -> list[dict]:
     matches: list[dict] = []
-    pattern = re.compile(_definition_pattern(symbol)) if not references else None
+    pattern = re.compile(rf"(?<![\w$]){re.escape(symbol)}(?![\w$])" if references else _definition_pattern(symbol))
     for directory, folders, filenames in os.walk(root, followlinks=False):
         parent = Path(directory)
         kept = []
@@ -189,38 +189,24 @@ def _python_fallback(files: ScopedFiles, root: Path, symbol: str, *, references:
                 info = files.checked_info(candidate)
                 if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
                     continue
-                text = candidate.read_text(encoding="utf-8")
+                with files.open_checked(candidate) as stream:
+                    for index, raw in enumerate(stream, 1):
+                        line = raw.decode("utf-8").rstrip("\r\n")
+                        for found in pattern.finditer(line):
+                            matches.append({
+                                "path": files.display_path(candidate), "line": index, "column": found.start() + 1,
+                                "text": line[:500], "_target": candidate, "_offset": stream.tell() - len(raw),
+                            })
+                            if len(matches) >= 200:
+                                return matches
             except (OSError, UnicodeDecodeError, ToolError):
                 continue
-            for index, line in enumerate(text.splitlines(), start=1):
-                positions = []
-                if references:
-                    start = 0
-                    while True:
-                        found = line.find(symbol, start)
-                        if found < 0:
-                            break
-                        before = line[found - 1] if found else ""
-                        after = line[found + len(symbol)] if found + len(symbol) < len(line) else ""
-                        if not _word_character(before) and not _word_character(after):
-                            positions.append(found)
-                        start = found + max(1, len(symbol))
-                else:
-                    found = pattern.search(line) if pattern else None
-                    if found:
-                        positions.append(found.start())
-                for position in positions:
-                    matches.append({
-                        "path": files.display_path(candidate), "line": index, "column": position + 1,
-                        "text": line[:500], "_target": candidate,
-                    })
-                    if len(matches) >= 200:
-                        return matches
     return matches
 
 
-def _search(files: ScopedFiles, root: Path, symbol: str, *, references: bool) -> list[dict]:
+def _search_with_status(files: ScopedFiles, root: Path, symbol: str, *, references: bool) -> tuple[list[dict], bool]:
     rg = shutil.which("rg")
+    truncated = False
     if rg:
         arguments = [rg, "--json", "--case-sensitive", "--no-messages", *_rg_globs(files, root)]
         if references:
@@ -228,31 +214,68 @@ def _search(files: ScopedFiles, root: Path, symbol: str, *, references: bool) ->
         else:
             arguments.extend(["-e", _definition_pattern(symbol)])
         arguments.extend(["--", str(root)])
-        code, stdout, _ = _run_limited(arguments, root, timeout=15)
+        code, stdout, _, stdout_truncated, _ = _run_limited_ex(arguments, root, timeout=15)
         if code not in {0, 1}:
             matches = _python_fallback(files, root, symbol, references=references)
         else:
             matches = _parse_rg_matches(files, root, stdout, symbol, references=references)
+            truncated = stdout_truncated
     else:
         matches = _python_fallback(files, root, symbol, references=references)
+    return matches, truncated or len(matches) >= 200
+
+
+def _search(files: ScopedFiles, root: Path, symbol: str, *, references: bool) -> list[dict]:
+    matches, _ = _search_with_status(files, root, symbol, references=references)
     return matches
 
 
+def _context_lines(stream):
+    while chunk := stream.readline(4096):
+        prefix = chunk[:1200].decode("utf-8", errors="replace").rstrip("\r\n")[:300]
+        while chunk and not chunk.endswith(b"\n"):
+            chunk = stream.readline(65536)
+        yield prefix
+
+
+def _context_start(stream, offset: int, previous_lines: int) -> int:
+    # The newline directly before the match terminates the previous line.
+    end = max(0, offset - 1)
+    while end and previous_lines:
+        begin = max(0, end - 4096)
+        stream.seek(begin)
+        block = stream.read(end - begin)
+        for match in reversed(list(re.finditer(b"\n", block))):
+            previous_lines -= 1
+            if not previous_lines:
+                return begin + match.start() + 1
+        end = begin
+    return 0 if previous_lines else offset
+
+
 def _attach_context(files: ScopedFiles, matches: list[dict], radius: int = 1) -> list[dict]:
-    cache: dict[Path, list[str]] = {}
+    by_target = defaultdict(list)
     for item in matches:
-        target = item.pop("_target")
-        if target not in cache:
-            try:
-                cache[target] = files.file_path(str(target)).read_text(encoding="utf-8", errors="replace").splitlines()
-            except (OSError, ToolError):
-                cache[target] = []
-        lines = cache[target]
-        line = item["line"]
-        if lines:
-            item["context"] = [f"{number}: {lines[number - 1][:300]}" for number in range(max(1, line - radius), min(len(lines), line + radius) + 1)]
-        else:
-            item["context"] = []
+        by_target[item.pop("_target")].append(item)
+    for target, items in by_target.items():
+        try:
+            with files.open_checked(target) as stream:
+                for item in items:
+                    line = item["line"]
+                    first = max(1, line - radius)
+                    offset = item.get("_offset")
+                    if isinstance(offset, int) and offset >= 0:
+                        stream.seek(_context_start(stream, offset, line - first))
+                        lines = islice(_context_lines(stream), line + radius - first + 1)
+                    else:
+                        stream.seek(0)
+                        lines = islice(_context_lines(stream), first - 1, line + radius)
+                    item["context"] = [f"{n}: {s}" for n, s in enumerate(lines, first)]
+        except (OSError, ToolError):
+            pass
+        for item in items:
+            item.setdefault("context", [])
+            item.pop("_offset", None)
     return matches
 
 
@@ -267,10 +290,14 @@ def _assignment_names(node: ast.AST) -> list[ast.Name]:
 
 
 def _python_definitions(files: ScopedFiles, target: Path, symbol: str) -> tuple[list[dict], str | None]:
-    if target.stat().st_size > 10 * 1024 * 1024:
-        return [], "Python definition parsing accepts files up to 10 MiB."
     try:
-        text = target.read_text(encoding="utf-8-sig")
+        with files.open_checked(target) as stream:
+            if os.fstat(stream.fileno()).st_size > 10 * 1024 * 1024:
+                return [], "Python definition parsing accepts files up to 10 MiB."
+            raw = stream.read(10 * 1024 * 1024 + 1)
+        if len(raw) > 10 * 1024 * 1024:
+            return [], "Python definition parsing accepts files up to 10 MiB."
+        text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return [], "Python definition parsing requires UTF-8 source."
     try:
@@ -307,7 +334,8 @@ def _python_definitions(files: ScopedFiles, target: Path, symbol: str) -> tuple[
 
 def _regex_python_definitions(files: ScopedFiles, target: Path, symbol: str) -> list[dict]:
     try:
-        lines = files.file_path(str(target)).read_text(encoding="utf-8-sig").splitlines()
+        with files.open_checked(target) as stream:
+            lines = stream.read(10 * 1024 * 1024 + 1).decode("utf-8-sig").splitlines()
     except (OSError, UnicodeDecodeError, ToolError):
         return []
     escaped = re.escape(symbol)
@@ -341,11 +369,15 @@ def _diagnostic_path(files: ScopedFiles, root: Path, raw_path: str) -> Path | No
 
 
 def _python_syntax_diagnostic(files: ScopedFiles, target: Path) -> dict | None:
-    if target.stat().st_size > 10 * 1024 * 1024:
-        return {"path": files.display_path(target), "line": 1, "column": 1, "severity": "error",
-                "message": "Python syntax checking accepts files up to 10 MiB.", "source": "python-syntax"}
     try:
-        raw = target.read_bytes()
+        with files.open_checked(target) as stream:
+            if os.fstat(stream.fileno()).st_size > 10 * 1024 * 1024:
+                return {"path": files.display_path(target), "line": 1, "column": 1, "severity": "error",
+                        "message": "Python syntax checking accepts files up to 10 MiB.", "source": "python-syntax"}
+            raw = stream.read(10 * 1024 * 1024 + 1)
+        if len(raw) > 10 * 1024 * 1024:
+            return {"path": files.display_path(target), "line": 1, "column": 1, "severity": "error",
+                    "message": "Python syntax checking accepts files up to 10 MiB.", "source": "python-syntax"}
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return {"path": files.display_path(target), "line": 1, "column": 1, "severity": "error",
@@ -362,28 +394,14 @@ def _python_syntax_diagnostic(files: ScopedFiles, target: Path) -> dict | None:
     return None
 
 
-def _run_diagnostic_tool(argv: list[str], cwd: Path) -> tuple[bytes, str | None]:
-    try:
-        code, stdout, stderr = _run_limited(argv, cwd, timeout=25)
-    except ToolError as error:
-        return b"", str(error)
-    if code not in {0, 1, 2}:
-        message = stderr.decode("utf-8", errors="replace").strip()[:400]
-        return stdout, message or f"tool exited with code {code}"
-    return stdout, None
-
-
 def _ruff_diagnostics(files: ScopedFiles, root: Path, output: bytes) -> list[dict]:
-    try:
-        payload = json.loads(output.decode("utf-8-sig"))
-    except (UnicodeDecodeError, ValueError):
-        return []
+    payload = json.loads(output.decode("utf-8-sig"))
     if not isinstance(payload, list):
-        return []
+        raise ValueError("Expected a Ruff JSON array.")
     result = []
     for item in payload:
-        if not isinstance(item, dict):
-            continue
+        if not isinstance(item, dict) or not item.get("filename") or "message" not in item:
+            raise ValueError("Invalid Ruff diagnostic.")
         target = _diagnostic_path(files, root, str(item.get("filename", "")))
         location = item.get("location") or {}
         if target is None:
@@ -398,16 +416,13 @@ def _ruff_diagnostics(files: ScopedFiles, root: Path, output: bytes) -> list[dic
 
 
 def _pyright_diagnostics(files: ScopedFiles, root: Path, output: bytes) -> list[dict]:
-    try:
-        payload = json.loads(output.decode("utf-8-sig"))
-    except (UnicodeDecodeError, ValueError):
-        return []
-    if not isinstance(payload, dict):
-        return []
+    payload = json.loads(output.decode("utf-8-sig"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("generalDiagnostics"), list):
+        raise ValueError("Expected a Pyright generalDiagnostics array.")
     result = []
     for item in payload.get("generalDiagnostics", []):
-        if not isinstance(item, dict):
-            continue
+        if not isinstance(item, dict) or not item.get("file") or "message" not in item:
+            raise ValueError("Invalid Pyright diagnostic.")
         target = _diagnostic_path(files, root, str(item.get("file", "")))
         start = (item.get("range") or {}).get("start") or {}
         if target is None:
@@ -448,6 +463,12 @@ def _tsc_diagnostics(files: ScopedFiles, root: Path, output: bytes) -> list[dict
     result = []
     pattern = re.compile(r"^(.*?)\((\d+),(\d+)\):\s+(error|warning)\s+TS\d+:\s*(.*)$")
     for line in output.decode("utf-8", errors="replace").splitlines():
+        global_error = re.fullmatch(r"(error|warning) (TS\d+): (.*)", line)
+        if global_error:
+            result.append({"path": files.display_path(root), "line": 1, "column": 1,
+                           "severity": global_error[1], "code": global_error[2],
+                           "message": global_error[3][:2000], "source": "tsc"})
+            continue
         match = pattern.match(line)
         if not match:
             continue
@@ -488,10 +509,12 @@ def code_intel(
         symbol = _validate_symbol(symbol)
         root, target = _repo_root(files, path, repo_path)
         if action == "references":
-            matches = _attach_context(files, _search(files, root, symbol, references=True))
+            raw_matches, search_truncated = _search_with_status(files, root, symbol, references=True)
+            matches = _attach_context(files, raw_matches)
             return {
                 "action": action, "symbol": symbol, "path": files.display_path(target) if target else "",
-                "repo_path": files.display_path(root), "references": matches, "truncated": len(matches) >= 200,
+                "repo_path": files.display_path(root), "references": matches,
+                "truncated": search_truncated or len(matches) >= 200,
             }
         definitions: list[dict] = []
         parse_error = None
@@ -499,7 +522,7 @@ def code_intel(
             definitions, parse_error = _python_definitions(files, target, symbol)
             if parse_error:
                 definitions = _regex_python_definitions(files, target, symbol)
-        cross_language = _search(files, root, symbol, references=False)
+        cross_language, search_truncated = _search_with_status(files, root, symbol, references=False)
         for item in cross_language:
             item.setdefault("kind", "definition")
             item.setdefault("end_line", None)
@@ -513,9 +536,11 @@ def code_intel(
         ordered = sorted(merged.values(), key=lambda item: (item["path"], item["line"], item["column"]))
         for item in ordered:
             item.pop("_target", None)
+            item.pop("_offset", None)
         result = {
             "action": action, "symbol": symbol, "path": files.display_path(target) if target else "",
-            "repo_path": files.display_path(root), "definitions": ordered[:200], "truncated": len(ordered) >= 200,
+            "repo_path": files.display_path(root), "definitions": ordered[:200],
+            "truncated": search_truncated or len(ordered) >= 200,
         }
         if parse_error:
             result["parse_error"] = parse_error
@@ -530,31 +555,36 @@ def code_intel(
             diagnostics.append(syntax)
     ruff = shutil.which("ruff")
     pyright = shutil.which("pyright")
-    tools["ruff"] = {"available": bool(ruff), "path": ruff}
-    tools["pyright"] = {"available": bool(pyright), "path": pyright}
-    if ruff:
-        output, error = _run_diagnostic_tool([ruff, "check", "--output-format", "json", "--no-cache", str(target or root)], root)
-        diagnostics.extend(_ruff_diagnostics(files, root, output))
-        if error:
-            tool_errors.append(f"ruff: {error}")
-    if pyright:
-        output, error = _run_diagnostic_tool([pyright, "--outputjson", str(target or root)], root)
-        diagnostics.extend(_pyright_diagnostics(files, root, output))
-        if error:
-            tool_errors.append(f"pyright: {error}")
     tsc = _tsc_executable(files, root)
     tsconfig = _find_tsconfig(files, root)
-    tools["tsc"] = {"available": bool(tsc), "path": tsc[-1] if tsc else None}
-    if tsc and (tsconfig is not None or target is not None and target.suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}):
-        arguments = [*tsc, "--noEmit", "--pretty", "false"]
-        arguments.extend(["--project", str(tsconfig)] if tsconfig else [str(target)])
-        output, error = _run_diagnostic_tool(arguments, root)
-        diagnostics.extend(_tsc_diagnostics(files, root, output))
-        if error:
-            tool_errors.append(f"tsc: {error}")
+    ts_target = tsconfig or (target if target and target.suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} else None)
+    for name, command, arguments, parser in (
+        ("ruff", [ruff] if ruff else [], ["check", "--output-format", "json", "--no-cache", str(target or root)], _ruff_diagnostics),
+        ("pyright", [pyright] if pyright else [], ["--outputjson", str(target or root)], _pyright_diagnostics),
+        ("tsc", tsc, ["--noEmit", "--pretty", "false", *(["--project"] if tsconfig else []), str(ts_target)], _tsc_diagnostics),
+    ):
+        tool = tools[name] = {"available": bool(command), "path": command[-1] if command else None,
+                              "status": "unavailable", "exit_code": None}
+        if not command or name == "tsc" and ts_target is None:
+            tool["detail"] = "Executable unavailable." if not command else "No TypeScript project or source selected."
+            continue
+        try:
+            code, output, stderr = _run_limited([*command, *arguments], root, timeout=25)
+            tool["exit_code"] = code
+            if code not in ((0, 1, 2) if name == "tsc" else (0, 1)):
+                raise ValueError(stderr.decode(errors="replace").strip()[:400] or f"Exit code {code}.")
+            findings = parser(files, root, output)
+            if not findings and (code or name == "tsc" and output.strip()):
+                raise ValueError(f"Exit code {code} without recognizable diagnostics.")
+            diagnostics.extend(findings)
+            tool["status"] = "findings" if findings else "passed"
+        except (OSError, ToolError, ValueError, TypeError, AttributeError) as error:
+            tool.update(status="tool_failed", detail=str(error)[:400])
+            tool_errors.append(f"{name}: {tool['detail']}")
     diagnostics = _deduplicate_diagnostics(diagnostics)
     return {
         "action": action, "path": files.display_path(target) if target else "",
         "repo_path": files.display_path(root), "diagnostics": diagnostics,
-        "tools": tools, "tool_errors": tool_errors, "truncated": len(diagnostics) >= 200,
+        "tools": tools, "tool_statuses": {name: tool["status"] for name, tool in tools.items()},
+        "tool_errors": tool_errors, "truncated": len(diagnostics) >= 200,
     }

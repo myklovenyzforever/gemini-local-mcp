@@ -1,6 +1,20 @@
-# Gemini Local MCP v2.0 · 54 项全栈工具参数速查表
+# Gemini Local MCP v2.2 · 工具参数速查表
 
-> 默认 `all`（全能模式）暴露全部 53 项通用工具（本机装有 Origin / Aspen Plus 时自动暴露第 54 项 `science_connector`）。亦可在系统托盘菜单或实时工作台顶栏一键切换 `coding`、`office_research`、`automation` 精简档位。
+默认 `all` 档提供 53 项工具，其中 31 项标记为只读。检测到 Origin 或 Aspen Plus 时，`all` 与 `office_research` 各增加 `science_connector`。
+
+| 任务或结果 | 工具与下一步 |
+| --- | --- |
+| 定位代码 | `search_text` → `code_intel` 查定义或引用 → `read_files_batch` 读命中行。 |
+| 修改与验证 | 单文件用 `edit_text`。跨文件用 `plan_changes` → 核对 diff → `apply_change_plan` → `run_checks`。 |
+| 审查与回滚 | 核对写入结果的 `checkpoint_id` 和 `recoverable`，用 `checkpoint_inspect` 审查，再对可恢复文件调用 `checkpoint_revert`。 |
+| 隔离编码 | `subagent_dispatch` 启动 worktree_code → `subagent_status` → review_worktree → apply_worktree 或 discard_worktree。 |
+| 科研办公 office_research | `read_document` 按 next_row / next_page 分页 → `write_document` → 按需 `office_export` → `artifact_inspect(action="preview")` 验收。 |
+| 网页与桌面 | 网页用 `browser_inspect` → `browser_act`，本机窗口用 `desktop_inspect` → `desktop_act`。 |
+| 当前档缺工具 | 先查当前工具列表，选同档可用工具。需要完整能力时提示切换对应 Profile 并刷新列表。 |
+| 计划过期 | 重跑 `plan_changes`，核对新的 diff、plan_id 和 expected_sha256 再应用。 |
+| SHA 冲突 | 重读当前原件并对比差异，用最新 SHA 重新预演或审查 worktree。 |
+| 检查失败 | 查看失败命令输出或 tool_statuses，修复后重跑该项，记录仍未通过或不可用的检查。 |
+| 预览降级 | Office 返回 html_fallback 时用 `read_document` 核对结构。需要版式验收时用 `office_export` 生成 PDF。 |
 
 ## 一、任务进度、时光机快照与预演批改工作台（6 项）
 - `task_progress(focus="", steps=None)`（只读）：更新本地主工作台与置顶悬浮窗顶部的实时焦点与步骤清单（`steps=[{"id": "s1", "title": "...", "status": "pending"|"in_progress"|"done"|"skipped"|"failed", "detail": ""}]`，最多 12 步）。
@@ -14,7 +28,7 @@
 - `list_directory(path="", offset=0, limit=100)`：列出目录内容；全盘模式下 `path=""` 返回所有已挂载盘符。
 - `directory_tree(path="", max_depth=3, max_entries=200, include_ignored=False)`：紧凑目录树，自动跳过 `.git`、`node_modules`、`.venv`、`__pycache__`。
 - `search_names(path="", pattern="*", limit=100, include_ignored=False)`：按文件名通配符递归查找。
-- `search_text(query, path="", regex=False, case_sensitive=False, file_glob=None, context_lines=1, max_matches=60, include_ignored=False)`：优先调用本机 `ripgrep` (`rg.exe`) 极速全文/正则检索（自动回退纯 Python 并保持沙箱/重解析点校验）。
+- `search_text(query, path="", regex=False, case_sensitive=False, file_glob=None, context_lines=1, max_matches=60, include_ignored=False)`：用 `rg --files` 流式枚举候选文件，通过已核验句柄搜索内容。达到预算时查看 `budget_reason` 并缩小搜索范围。
 - `code_intel(action="definition"|"references"|"diagnostics", path="", symbol=None, line=None, repo_path="")`：Python AST 精确符号定义 + 跨语言 `rg` 定义/引用定位 + 本地静态诊断（`py_compile`/`ruff`/`pyright`/`tsc --noEmit`）。
 - `file_info(path)`：获取文件或目录属性、大小与修改时间。
 - `file_outline(path, max_symbols=120)`：提取代码或 Markdown 的类、函数、章节标题及行号区间。
@@ -25,7 +39,7 @@
 - `git_status_diff(repo_path="", include_diff=True, staged=False, target_path=None, log_count=8)`：免确认弹窗只读查看 Git 分支状态、最近提交与差异。
 
 ## 三、交付物实时预览、Office/PDF/PPTX 引擎与科研软件（6 项）
-- `artifact_inspect(action="list"|"preview", path=None, artifact_id=None, title="")`（只读）：查看已自动登记的交付物列表，或将指定 `.html/.md/.mmd/.svg/.tex/.pdf/.docx/.xlsx/.pptx`/图片推送至工作台右侧实时预览窗（Office 文档自动转高保真 PDF 缓存预览）。
+- `artifact_inspect(action="list"|"preview", path=None, artifact_id=None, title="")`（只读）：查看已自动登记的交付物列表，或将指定 `.html/.md/.mmd/.svg/.tex/.pdf/.docx/.xlsx/.pptx`/图片推送至工作台右侧实时预览窗（Office 文档在预览可见或显式请求时生成 PDF，失败时返回结构化 HTML）。
 - `read_document(path, sheet=None, start_page=1, end_page=15, start_row=1, max_rows=100)`（只读）：原生解析 `.docx`、`.xlsx/.csv/.tsv`、`.pptx`（含 `title`/`subtitle`/`body`/`table_rows`/`notes`/`embedded_images`）及 `.pdf`。
 - `write_document(path, title="", blocks=None, sheets=None, slides=None, overwrite=False)`：零额外依赖原生生成标准 `.docx`、`.xlsx` 或 **16:9 `.pptx`**：
   - 写 `.docx` 传 `title` + `blocks`（`heading` / `paragraph` / `bullet` / `table` / `image`）；
@@ -44,7 +58,7 @@
 - `write_clipboard(text)`：将文本（上限 512 KiB）写入 Windows 剪贴板。
 
 ## 五、多模型子智能体协同与桌面 GUI 无障碍操控（4 项）
-- `subagent_dispatch(action="start"|"cancel"|"apply_worktree", agent="codex"|"stepcode", prompt="", cwd="", mode="ask"|"review"|"worktree_code", subagent_id=None, files_context=None, model=None, reasoning_effort=None)`：后台非阻塞调度本机 OpenAI Codex CLI 或 StepCode CLI；`worktree_code` 模式自动创建隔离临时 `git worktree` 编码，审查通过后用 `apply_worktree` 安全同步回原仓库。
+- `subagent_dispatch(action="start"|"cancel"|"review_worktree"|"apply_worktree"|"discard_worktree", agent="codex"|"stepcode", prompt="", cwd="", mode="ask"|"review"|"worktree_code", subagent_id=None, files_context=None, model=None, reasoning_effort=None)`：后台非阻塞调度本机 OpenAI Codex CLI 或 StepCode CLI；`worktree_code` 模式自动创建隔离临时 `git worktree` 编码，用 `review_worktree` 核对变更，成功退出后用 `apply_worktree` 整批登记快照，或用 `discard_worktree` 丢弃。
 - `subagent_status(subagent_id=None, wait_seconds=0.0, tail_chars=8000)`（只读）：免确认弹窗轮询子智能体运行状态、输出尾部与隔离 `worktree` 的 `git diff`（`wait_seconds` 支持 0～25 秒）。
 - `desktop_inspect(action="windows"|"snapshot", window_title=None, hwnd=None, max_nodes=150)`（只读）：通过 `.NET UIAutomation` 列出顶层可见窗口或提取指定窗口的 `[u1]` 无障碍控件树（自动屏蔽密码框与敏感安全窗口）。
 - `desktop_act(action="invoke"|"click"|"set_text"|"send_keys"|"focus", hwnd=None, window_title=None, ref=None, control_name=None, control_type=None, text=None, keys=None)`：操控桌面原生应用控件（受系统托盘与工作台顶栏「UIA 紧急暂停开关」实时管控）。

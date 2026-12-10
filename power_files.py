@@ -19,7 +19,7 @@ from pathlib import Path
 
 from fastmcp.exceptions import ToolError
 
-from drive_files import REPARSE, TEXT_LIMIT, ScopedFiles
+from drive_files import REPARSE, TEXT_LIMIT, ScopedFiles, _io_path
 
 
 ZIP_SUFFIXES = (".zip", ".whl", ".docx", ".xlsx", ".pptx")
@@ -36,7 +36,7 @@ def _walk_tree(files: ScopedFiles, root: Path, ignored: frozenset[str], *, skip:
     while pending:
         directory = pending.pop()
         files.checked_directory(directory)
-        with os.scandir(directory) as entries:
+        with os.scandir(_io_path(directory)) as entries:
             children = sorted(entries, key=lambda entry: entry.name.casefold()) if ordered else entries
             for entry in children:
                 child = Path(entry.path)
@@ -54,8 +54,8 @@ def _walk_tree(files: ScopedFiles, root: Path, ignored: frozenset[str], *, skip:
                     yield child, False
 
 
-def _digest(path: Path) -> str:
-    with path.open("rb") as stream:
+def _digest(files: ScopedFiles, path: Path) -> str:
+    with files.open_checked(path) as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
@@ -87,7 +87,7 @@ def compare_files(files: ScopedFiles, left_path: str, right_path: str, context_l
         shared = ltree.keys() & rtree.keys()
         modified = [
             ltree[key].relative_to(left).as_posix() for key in sorted(shared)
-            if ltree[key].stat().st_size != rtree[key].stat().st_size or _digest(ltree[key]) != _digest(rtree[key])
+            if _io_path(ltree[key]).stat().st_size != _io_path(rtree[key]).stat().st_size or _digest(files, ltree[key]) != _digest(files, rtree[key])
         ]
         return {
             "kind": "directory",
@@ -97,8 +97,8 @@ def compare_files(files: ScopedFiles, left_path: str, right_path: str, context_l
             "truncated": left_truncated or right_truncated,
         }
 
-    sizes = (left.stat().st_size, right.stat().st_size)
-    hashes = (_digest(left), _digest(right))
+    sizes = (_io_path(left).stat().st_size, _io_path(right).stat().st_size)
+    hashes = (_digest(files, left), _digest(files, right))
     result = {
         "kind": "file", "identical": hashes[0] == hashes[1],
         "left": {"path": files.display_path(left), "bytes": sizes[0], "sha256": hashes[0]},
@@ -106,7 +106,8 @@ def compare_files(files: ScopedFiles, left_path: str, right_path: str, context_l
     }
     if max(sizes) > TEXT_LIMIT:
         return {**result, "comparison": "hash", "diff": "", "truncated": False}
-    raw_left, raw_right = left.read_bytes(), right.read_bytes()
+    raw_left = files.read_bounded(left, TEXT_LIMIT, "The file changed before comparison.")
+    raw_right = files.read_bounded(right, TEXT_LIMIT, "The file changed before comparison.")
     try:
         if b"\0" in raw_left or b"\0" in raw_right:
             return {**result, "comparison": "binary", "diff": "", "truncated": False}
@@ -203,7 +204,7 @@ def _create_archive(files: ScopedFiles, destination: Path, source: Path, format:
     if files._contains_excluded(destination):
         raise ToolError("The archive path contains a protected path.")
     count = 0
-    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".mcp-archive-") as temp:
+    with tempfile.TemporaryDirectory(dir=_io_path(destination.parent), prefix=".mcp-archive-") as temp:
         stage = files.resolve(temp, allow_root=True)
         output = files.resolve_with_parents(str(stage / "output"))
         iterator = (
@@ -220,7 +221,7 @@ def _create_archive(files: ScopedFiles, destination: Path, source: Path, format:
                 else:
                     archive.add(child, arcname=name, recursive=False)
                 count += not is_directory
-        files.resolve(str(output)).rename(files.resolve_with_parents(str(destination)))
+        _io_path(files.resolve(str(output))).rename(_io_path(files.resolve_with_parents(str(destination))))
     return {"action": "create", "archive_path": files.display_path(destination), "format": format, "files": count}
 
 
@@ -256,7 +257,7 @@ def _stage_archive(files: ScopedFiles, archive_path: Path, stage: Path) -> tuple
             if size < 0 or total + size > ARCHIVE_LIMIT:
                 raise ToolError("An archive may expand to at most 512 MiB.")
             source = archive.open(member) if is_zip else archive.extractfile(member)
-            with source as stream, child.open("xb") as output:
+            with source as stream, _io_path(child).open("xb") as output:
                 remaining = size
                 while chunk := stream.read(min(1024 * 1024, remaining + 1)):
                     if len(chunk) > remaining:
@@ -291,7 +292,7 @@ def _publish_archive(files: ScopedFiles, stage: Path, destination: Path) -> None
             else:
                 if target.exists():
                     raise ToolError("Extraction would replace an existing file.")
-                child.rename(target)
+                _io_path(child).rename(_io_path(target))
                 installed_files.append(target)
     except (OSError, ToolError):
         for path in reversed(installed_files):
@@ -333,7 +334,7 @@ def manage_archive(files: ScopedFiles, action: str, archive_path: str, target_pa
 
             archive = files.file_path(archive_path)
             with _archive_destination(files, target_path) as destination:
-                with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".mcp-archive-") as temp:
+                with tempfile.TemporaryDirectory(dir=_io_path(destination.parent), prefix=".mcp-archive-") as temp:
                     stage = files.resolve_with_parents(str(Path(temp) / "contents"))
                     stage.mkdir()
                     count, total = _stage_archive(files, archive, stage)
@@ -496,7 +497,7 @@ def query_sqlite(files: ScopedFiles, db_path: str, sql: str | None, params: list
     database = files.file_path(db_path)
     companions = [files.resolve(str(database) + name, missing_ok=True) for name in ("-wal", "-shm", "-journal")]
     uri = database.as_uri() + "?mode=ro"
-    with database.open("rb") as stream:
+    with files.open_checked(database) as stream:
         header = stream.read(20)
     if header[18:20] == b"\x02\x02" and not all(path.is_file() for path in companions[:2]):
         # Opening an idle WAL database must not create the missing WAL or shared-memory file.

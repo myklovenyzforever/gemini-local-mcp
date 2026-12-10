@@ -24,10 +24,10 @@ $private = Join-Path $project '.private'
 $bin = Join-Path $project 'bin'
 $tunnelToken = Join-Path $private 'tunnel.token'
 $mcpPython = Join-Path $project '.venv\Scripts\python.exe'
-$pythonw = Join-Path $project '.venv\Scripts\pythonw.exe'
 $mcpScript = Join-Path $project 'server.py'
 $identityLauncher = Join-Path $project 'start-identity.ps1'
 $trayScript = Join-Path $project 'tray_host.py'
+$logHostScript = Join-Path $project 'service_logs.py'
 $managePath = Join-Path $project 'manage.ps1'
 $psExe = (Get-Process -Id $PID).Path
 $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
@@ -40,9 +40,13 @@ try {
 } catch {
     if ($Action -in @('start', 'restart')) { throw }
     $configLoadError = $_.Exception.Message
+    Write-Warning ("config.json 无法解析（{0}）；将按安装目录特征发现已运行进程，请先修复 config.json。" -f $configLoadError)
     $config = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $project 'config.example.json') | ConvertFrom-Json
 }
-$publicOrigin = if ($Action -in @('start', 'restart')) { Get-PublicOrigin $config } else { $null }
+$publicOrigin = $null
+if ($Action -in @('start', 'restart') -and $Service -in @('mcp', 'identity', 'all')) {
+    try { $publicOrigin = Get-PublicOrigin $config } catch { Write-Warning $_.Exception.Message }
+}
 $mcpPublicMatch = if ($publicOrigin) {
     '--public-url(?:=|\s+)"?{0}(?=["\s]|$)' -f [regex]::Escape($publicOrigin)
 }
@@ -61,11 +65,13 @@ $allServices = @(
         Exe          = $psExe
         Match        = '--http-port(?:=|\s+)"?{0}(?=["\s]|$)' -f $identityPort
         ProjectMatch = '(?:-File\s+"?{0}|{1}\\keycloak[^"\\]*\\bin\\kc\.bat)(?=["\s]|$)' -f [regex]::Escape($identityLauncher), [regex]::Escape($bin)
-        Wrappers     = @('cmd.exe', 'powershell.exe', 'pwsh.exe')
+        Wrappers     = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'python.exe', 'pythonw.exe')
         Arguments    = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $identityLauncher
         Check        = "http://127.0.0.1:$identityPort/identity/realms/gemini/.well-known/openid-configuration"
         Http         = '200'
         Timeout      = 55
+        Subsystem    = '身份服务'
+        Repair       = '检查 Keycloak、Java 及 .private 中的身份配置，再运行 .\manage.ps1 start identity'
     },
     [pscustomobject]@{
         Name         = 'mcp'
@@ -75,10 +81,12 @@ $allServices = @(
         Match        = $null
         ProjectMatch = [regex]::Escape($mcpScript) + '(?=["\s]|$)'
         Wrappers     = @('python.exe', 'cmd.exe')
-        Arguments    = '"{0}" --public-url "{1}"' -f $mcpScript, $publicOrigin
+        Arguments    = '-u "{0}" --public-url "{1}"' -f $mcpScript, $publicOrigin
         Check        = "http://127.0.0.1:$mcpPort/.well-known/oauth-authorization-server"
         Http         = '200'
         Timeout      = 20
+        Subsystem    = '本地工作台'
+        Repair       = '检查 .venv 和 MCP 日志，再运行 .\manage.ps1 start mcp'
     },
     [pscustomobject]@{
         Name         = 'tunnel'
@@ -87,14 +95,18 @@ $allServices = @(
         Exe          = Join-Path $bin 'cloudflared.exe'
         Match        = '--metrics(?:=|\s+)"?{0}(?=["\s]|$)' -f [regex]::Escape($metricsAddress)
         ProjectMatch = [regex]::Escape($tunnelToken) + '(?=["\s]|$)'
-        Wrappers     = @('cmd.exe')
+        Wrappers     = @('cmd.exe', 'python.exe', 'pythonw.exe')
         Arguments    = 'tunnel --no-autoupdate --edge-ip-version 4 --protocol http2 --metrics {0} run --token-file "{1}"' -f $metricsAddress, $tunnelToken
         Check        = "http://$metricsAddress/ready"
         Http         = '200'
         Timeout      = 40
+        Subsystem    = '公网隧道'
+        Repair       = '检查 cloudflared、tunnel.token 和网络，再运行 .\manage.ps1 restart tunnel'
     }
 )
-$services = @(if ($Service -eq 'all') { $allServices } else { $allServices | Where-Object { $_.Name -eq $Service } })
+$services = @(foreach ($name in 'mcp', 'identity', 'tunnel') {
+    if ($Service -in @('all', $name)) { $allServices | Where-Object Name -eq $name }
+})
 
 function Get-LocalHttpCode([string]$Url) {
     try {
@@ -121,7 +133,26 @@ function Test-PortListening([int]$Port) {
 
 function Find-ServiceProcess($Svc) {
     $bound = @(Get-NetTCPConnection -LocalPort $Svc.Port -State Listen -ErrorAction SilentlyContinue)
-    if (-not $bound.Count) { return $null }
+    if (-not $bound.Count) {
+        if (-not $configLoadError) { return $null }
+        $fallbackProc = Get-CimInstance Win32_Process -Filter ("Name='{0}'" -f $Svc.ProcessName) -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine -match $Svc.ProjectMatch } |
+            Sort-Object CreationDate | Select-Object -First 1
+        if (-not $fallbackProc) { return $null }
+        $ownerPid = [int]$fallbackProc.ProcessId
+        $child = $fallbackProc
+        for ($hop = 0; $hop -lt 4 -and $child.ParentProcessId -and $Svc.Wrappers.Count; $hop++) {
+            $parent = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $child.ParentProcessId) -ErrorAction SilentlyContinue
+            if (-not $parent -or $parent.Name -notin $Svc.Wrappers -or $parent.CreationDate -gt $child.CreationDate) { break }
+            if ($parent.CommandLine -match $Svc.ProjectMatch) { $ownerPid = [int]$parent.ProcessId }
+            $child = $parent
+        }
+        return [pscustomobject]@{
+            ProcessId   = [int]$fallbackProc.ProcessId
+            OwnerPid    = $ownerPid
+            CommandLine = $fallbackProc.CommandLine
+        }
+    }
     $listener = [pscustomobject]@{
         ProcessId   = if ($bound.Count -eq 1) { $bound[0].OwningProcess } else { $null }
         OwnerPid    = $null
@@ -148,6 +179,20 @@ function Find-ServiceProcess($Svc) {
     return $listener
 }
 
+function Get-LogHost([string]$Name) {
+    $pattern = '"{0}"\s+{1}\s' -f [regex]::Escape($logHostScript), [regex]::Escape($Name)
+    Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match $pattern } | Sort-Object CreationDate | Select-Object -First 1
+}
+
+function Start-LoggedProcess([string]$Name, [string]$Exe, [string]$Arguments) {
+    if (-not (Test-Path -LiteralPath $mcpPython -PathType Leaf)) { throw 'Python was not found in .venv\Scripts.' }
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Missing executable for $Name." }
+    Rotate-ServiceLog $Name
+    $command = '"{0}" {1} "{2}" {3}' -f $logHostScript, $Name, $Exe, $Arguments
+    Start-Process -FilePath $mcpPython -ArgumentList $command -WorkingDirectory $project -WindowStyle Hidden -PassThru
+}
+
 function Stop-ProcessTree([int]$ProcessId, [switch]$Force) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -162,9 +207,10 @@ function Stop-ProcessTree([int]$ProcessId, [switch]$Force) {
 
 function Stop-ServiceCleanly($Svc) {
     $running = Find-ServiceProcess $Svc
-    if (-not $running -or -not $running.OwnerPid) { return }
-    $ownerPid = [int]$running.OwnerPid
-    $listenerPid = if ($running.ProcessId) { [int]$running.ProcessId } else { 0 }
+    $logHost = Get-LogHost $Svc.Name
+    if (-not $running.OwnerPid -and -not $logHost) { return }
+    $ownerPid = if ($logHost) { [int]$logHost.ProcessId } else { [int]$running.OwnerPid }
+    $listenerPid = if ($running.OwnerPid) { [int]$running.ProcessId } else { 0 }
 
     Stop-ProcessTree $ownerPid
     if ($listenerPid -and $listenerPid -ne $ownerPid -and (Get-Process -Id $listenerPid -ErrorAction SilentlyContinue)) {
@@ -191,7 +237,7 @@ function Stop-ServiceCleanly($Svc) {
 }
 
 function Rotate-ServiceLog([string]$Name) {
-    $maxBytes = 10MB
+    $maxBytes = 5MB
     $keepBytes = 2MB
     foreach ($suffix in @('.log', '.error.log')) {
         $path = Join-Path $private ($Name + $suffix)
@@ -234,14 +280,14 @@ using System;
 using System.Runtime.InteropServices;
 public static class GeminiLocalMcpTrayNative {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern IntPtr FindWindowW(string lpClassName, IntPtr lpWindowName);
+    public static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 }
 '@
         Add-Type -TypeDefinition $source -Language CSharp
     }
-    return [GeminiLocalMcpTrayNative]::FindWindowW('GeminiLocalMcpTrayWnd', [IntPtr]::Zero)
+    return [GeminiLocalMcpTrayNative]::FindWindowW('GeminiLocalMcpTrayWnd', "Gemini Local MCP Tray - $project")
 }
 
 function Get-TrayProcesses {
@@ -252,12 +298,11 @@ function Get-TrayProcesses {
 }
 
 function Test-TrayRunning {
-    if ((Find-TrayWindow) -ne [IntPtr]::Zero) { return $true }
-    return (Get-TrayProcesses).Count -gt 0
+    return (Find-TrayWindow) -ne [IntPtr]::Zero
 }
 
 function Stop-Tray {
-    if (-not (Test-TrayRunning)) { return }
+    if (-not @(Get-TrayProcesses).Count) { return }
     if ((Test-Path -LiteralPath $mcpPython -PathType Leaf) -and (Test-Path -LiteralPath $trayScript -PathType Leaf)) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -268,7 +313,7 @@ function Stop-Tray {
         }
         $deadline = [DateTime]::UtcNow.AddSeconds(2.5)
         while ([DateTime]::UtcNow -lt $deadline) {
-            if (-not (Test-TrayRunning)) { return }
+            if (-not @(Get-TrayProcesses).Count) { return }
             Start-Sleep -Milliseconds 150
         }
     }
@@ -283,14 +328,20 @@ function Stop-Tray {
 }
 
 function Start-Tray {
-    if (-not (Test-Path -LiteralPath $trayScript -PathType Leaf)) { return }
     if (Test-TrayRunning) { return }
-    $trayPython = if (Test-Path -LiteralPath $pythonw -PathType Leaf) { $pythonw } else { $mcpPython }
-    if (-not (Test-Path -LiteralPath $trayPython -PathType Leaf)) {
-        throw 'Python was not found in .venv\Scripts.'
+    if (-not (Test-Path -LiteralPath $trayScript -PathType Leaf)) { throw 'tray_host.py is missing.' }
+    if (-not @(Get-TrayProcesses).Count) {
+        $process = Start-LoggedProcess 'tray' $mcpPython ('-u "{0}"' -f $trayScript)
     }
-    Start-Process -FilePath $trayPython -ArgumentList ('"{0}"' -f $trayScript) -WorkingDirectory $project -WindowStyle Hidden | Out-Null
-    Start-Sleep -Milliseconds 250
+    $delay = 150
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        if (Test-TrayRunning) { return }
+        if ($process -and $process.HasExited) { break }
+        Start-Sleep -Milliseconds $delay
+        $delay = [Math]::Min(1000, $delay * 2)
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw '托盘窗口未就绪，请检查 .private\tray.error.log 并运行 .\manage.ps1 tray'
 }
 
 function Test-AutostartInstalled {
@@ -354,41 +405,44 @@ function Set-Autostart([string]$Mode) {
     Write-Output "${autostartTaskName}: installed"
 }
 
+function Get-ServiceHealth($Svc) {
+    $listener = Find-ServiceProcess $Svc
+    $http = Get-LocalHttpCode $Svc.Check
+    $hud = if ($Svc.Name -eq 'mcp') { Get-LocalHttpCode "$monitorUrl/api/health" }
+    [pscustomobject]@{
+        Listener = $listener
+        Http = $http
+        Hud = $hud
+        Ready = $listener.OwnerPid -and $http -eq $Svc.Http -and ($Svc.Name -ne 'mcp' -or $hud -eq '200')
+    }
+}
+
 function Show-Status {
-    $rows = @()
     foreach ($svc in $services) {
-        $listener = Find-ServiceProcess $svc
-        $detail = if (-not $listener) { 'Stopped' } elseif ($listener.OwnerPid) { 'Running' } else { 'Port in use' }
-        if ($listener -and $listener.OwnerPid -and $svc.Name -eq 'mcp') {
-            if ((Get-LocalHttpCode "$monitorUrl/api/state") -eq '200') {
-                $detail = "Running (HUD :$monitorPort)"
+        $health = Get-ServiceHealth $svc
+        $status = if (-not $health.Listener) { 'Stopped' } elseif (-not $health.Listener.OwnerPid) { 'Port in use' }
+                  elseif ($health.Http -ne $svc.Http) { "Not ready (HTTP $($health.Http))" } else { 'Ready' }
+        [pscustomobject]@{
+            Subsystem = $svc.Subsystem; Service = $svc.Name; Status = $status; Port = $svc.Port
+            ProcessId = $health.Listener.ProcessId; Repair = if ($status -ne 'Ready') { $svc.Repair }
+        }
+        if ($svc.Name -eq 'mcp') {
+            [pscustomobject]@{
+                Subsystem = $svc.Subsystem; Service = 'HUD'; Status = "HTTP $($health.Hud)"; Port = $monitorPort
+                ProcessId = $null; Repair = if ($health.Hud -ne '200') { '.\manage.ps1 restart mcp' }
+            }
+            $trayRunning = Test-TrayRunning
+            [pscustomobject]@{
+                Subsystem = $svc.Subsystem; Service = 'tray'; Status = if ($trayRunning) { 'Ready' } else { 'Stopped' }
+                Port = $null; ProcessId = $null; Repair = if (-not $trayRunning -and -not $NoTray) { '.\manage.ps1 tray' }
             }
         }
-        if ($listener -and $listener.OwnerPid -and $svc.Name -eq 'tunnel') {
-            try {
-                $readyJson = (& $curlExe -s --max-time 2 --noproxy '*' $svc.Check) | ConvertFrom-Json
-                if ($null -ne $readyJson.readyConnections) { $detail = "Running ($($readyJson.readyConnections) conns)" }
-            } catch {}
-        }
-        $rows += [pscustomobject]@{
-            Service   = $svc.Name
-            Port      = $svc.Port
-            ProcessId = if ($listener) { $listener.ProcessId } else { $null }
-            Status    = $detail
-        }
     }
-    $trayRunning = Test-TrayRunning
-    $rows += [pscustomobject]@{
-        Service   = 'tray'
-        Port      = $null
-        ProcessId = $null
-        Status    = if ($trayRunning) { 'Running' } else { 'Stopped' }
-    }
-    $rows
 }
 
 function Show-ServiceLogs {
     $selected = @(if ($Service -eq 'all') { $allServices } else { $allServices | Where-Object { $_.Name -eq $Service } })
+    if ($Service -eq 'all') { $selected += [pscustomobject]@{ Name = 'tray' } }
     if ($Follow) {
         $paths = @()
         foreach ($svc in $selected) {
@@ -417,68 +471,110 @@ function Show-ServiceLogs {
     }
 }
 
-function Start-SelectedServices {
-    New-Item -ItemType Directory -Path $private -Force | Out-Null
-    $launched = @()
-    try {
-        foreach ($svc in $services) {
-            $existing = Find-ServiceProcess $svc
-            if ($existing -and -not $existing.OwnerPid) {
-                throw "Port $($svc.Port) is held by a different process."
-            }
-            if ($existing -and $svc.Name -eq 'mcp' -and $existing.CommandLine -match '--public-url(?:=|\s+)' -and
-                $existing.CommandLine -notmatch $mcpPublicMatch) {
-                throw 'The MCP service is using a different public URL. Use -Action restart to apply the configured URL.'
-            }
-            $process = $null
-            if (-not $existing) {
-                Rotate-ServiceLog $svc.Name
-                if (-not (Test-Path -LiteralPath $svc.Exe -PathType Leaf)) {
-                    throw "Could not find $($svc.Exe)."
-                }
-                $arguments = '/d /s /v:off /c ""{0}" {1} > ".private\{2}.log" 2> ".private\{2}.error.log" < NUL"' -f $svc.Exe, $svc.Arguments, $svc.Name
-                $process = Start-Process -FilePath $env:ComSpec -ArgumentList $arguments -WorkingDirectory $project -WindowStyle Hidden -PassThru
-                $launched += $process
-            }
-            $deadline = [DateTime]::UtcNow.AddSeconds($svc.Timeout)
-            $lastCode = '000'
-            $ready = $false
-            do {
-                if ($process -and $process.HasExited) {
-                    throw "$($svc.Name) exited before it became ready. See logs in .private."
-                }
-                $lastCode = Get-LocalHttpCode $svc.Check
-                $listener = if ($lastCode -eq $svc.Http) { Find-ServiceProcess $svc }
-                if ($listener -and $listener.OwnerPid) { $ready = $true; break }
-                Start-Sleep -Milliseconds 350
-            } while ([DateTime]::UtcNow -lt $deadline)
-            if (-not $ready) {
-                throw "$($svc.Name) did not become ready (last HTTP=$lastCode). See logs in .private."
-            }
-        }
-    } catch {
-        for ($index = $launched.Count - 1; $index -ge 0; $index--) {
-            try {
-                if (-not $launched[$index].HasExited) { Stop-ProcessTree $launched[$index].Id -Force }
-            } catch {
-                Write-Warning $_.Exception.Message
-            }
-        }
-        throw
+function Start-OneService($Svc) {
+    $existing = Find-ServiceProcess $Svc
+    if ($existing -and -not $existing.OwnerPid) { throw "Port $($Svc.Port) is held by a different process." }
+    if ($existing -and $Svc.Name -eq 'mcp' -and $mcpPublicMatch -and $existing.CommandLine -match '--public-url(?:=|\s+)' -and
+        $existing.CommandLine -notmatch $mcpPublicMatch) {
+        throw 'The MCP service is using a different public URL. Use .\manage.ps1 restart mcp to apply the configured URL.'
     }
+    $process = $null
+    if (-not $existing -and -not (Get-LogHost $Svc.Name)) {
+        if ($Svc.Name -in @('mcp', 'identity') -and -not $publicOrigin) { throw "Configure the OAuth origin with $initConfigCommand." }
+        $process = Start-LoggedProcess $Svc.Name $Svc.Exe $Svc.Arguments
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds($Svc.Timeout)
+    $delay = 350
+    do {
+        if ($process -and $process.HasExited) { throw "进程提前退出，见 .private\$($Svc.Name).error.log" }
+        $health = Get-ServiceHealth $Svc
+        if ($health.Ready) { return }
+        Start-Sleep -Milliseconds $delay
+        $delay = [Math]::Min(4000, $delay * 2)
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "就绪探测超时 (HTTP $($health.Http))"
+}
 
-    if (-not $NoTray -and [Environment]::UserInteractive -and (Test-Path -LiteralPath $trayScript -PathType Leaf)) {
-        Start-Tray
+function Start-SelectedServices {
+    $failed = @()
+    foreach ($svc in $services) {
+        try {
+            Start-OneService $svc
+        } catch {
+            $failed += $svc.Name
+            Write-Warning "[$($svc.Subsystem)] $($svc.Name): $($_.Exception.Message)  $($svc.Repair)"
+        }
+        if ($svc.Name -eq 'mcp' -and -not $NoTray -and [Environment]::UserInteractive) {
+            try { Start-Tray } catch {
+                $failed += 'tray'
+                Write-Warning "[本地工作台] $($_.Exception.Message)"
+            }
+        }
     }
     Show-Status
+    if ($failed.Count) { throw ("未就绪的服务: " + ($failed -join ', ')) }
 }
 
 function Write-Check([string]$Level, [string]$Label, [string]$Detail, [string]$Fix) {
     $color = if ($Level -eq 'OK') { 'Green' } elseif ($Level -eq 'WARN') { 'Yellow' } else { 'Red' }
-    Write-Host ("[{0}] {1} - {2}" -f $Level, $Label, $Detail) -ForegroundColor $color
+    $line = "[$Level] $Label"
+    if ($Detail) { $line += " - $Detail" }
+    Write-Host $line -ForegroundColor $color
     if ($Fix) { Write-Host ("      修复: {0}" -f $Fix) -ForegroundColor DarkGray }
     if ($Level -eq 'FAIL') { $script:doctorFailures++ }
     if ($Level -eq 'WARN') { $script:doctorWarnings++ }
+}
+
+function Test-PrivateDirectoryAcl([string]$Path) {
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $sid = [Security.Principal.SecurityIdentifier]
+        $trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')
+        if ($acl.GetOwner($sid).Value -notin $trusted) { return $false }
+        $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if ($null -eq $raw.DiscretionaryAcl) { return $false }
+        foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin ($trusted + 'S-1-3-0' + 'S-1-3-4')) {
+                return $false
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Test-AutostartTarget([xml]$TaskXml) {
+    $task = $TaskXml.Task
+    $exec = @($task.Actions.Exec)
+    if ($exec.Count -ne 1 -or $task.Actions.ChildNodes.Count -ne 1 -or $null -eq $task.Triggers.LogonTrigger -or
+        $task.Settings.Enabled -eq 'false' -or $task.Triggers.LogonTrigger.Enabled -eq 'false') { return $false }
+    if ([IO.Path]::GetFileName(([string]$exec[0].Command).Trim('"')) -notin @('powershell.exe', 'pwsh.exe')) { return $false }
+    $cwd = ([string]$exec[0].WorkingDirectory).Trim('"').TrimEnd('\')
+    if ($cwd -and $cwd -ne $project) { return $false }
+    $target = [regex]::Escape($managePath)
+    $flags = '(?:(?:-NoProfile|-NonInteractive|-NoLogo|-WindowStyle\s+Hidden|-ExecutionPolicy\s+Bypass)\s+)*'
+    return ([string]$exec[0].Arguments).Trim() -match ('^' + $flags + '-File\s+(?:"' + $target + '"|' + $target + ')\s+(?:-Action\s+)?start(?:\s+(?:-Service\s+)?all)?$')
+}
+
+function Show-EffectiveScope {
+    if (-not (Test-Path -LiteralPath $mcpPython -PathType Leaf)) {
+        Write-Check 'WARN' '实际文件作用域' '需要安装项目虚拟环境后才能读取'
+        return
+    }
+    try {
+        $scopeJson = & $mcpPython -B $mcpScript --print-scope 2>$null
+        if ($LASTEXITCODE -ne 0) { throw 'scope unavailable' }
+        $scope = ($scopeJson | Out-String) | ConvertFrom-Json
+        Write-Check 'OK' '实际默认根目录' $scope.default_root
+        $level = if (@($scope.available_roots).Count -eq @($scope.roots).Count) { 'OK' } else { 'WARN' }
+        Write-Check $level '生效根目录' ($scope.roots -join ', ')
+        Write-Check $level '在线根目录' ($scope.available_roots -join ', ')
+        Write-Check 'OK' '硬保护目录（含配置排除项）' ($scope.protected_paths -join ', ')
+        Write-Check 'OK' '硬保护路径规则' ($scope.protected_patterns -join ', ')
+    } catch {
+        Write-Check 'FAIL' '实际文件作用域' '无法加载生效配置' '检查 file-scope.json，或运行 .\scripts\init-config.ps1 -ResetScope'
+    }
 }
 
 function Invoke-Doctor {
@@ -549,6 +645,11 @@ function Invoke-Doctor {
     $keycloak = Find-BundledExecutable $project 'keycloak*' 'bin\kc.bat'
     if ($keycloak) { Write-Check 'OK' 'Keycloak' '已找到内置发行包' }
     else { Write-Check 'WARN' 'Keycloak' 'bin\keycloak* 中未找到 kc.bat' '解压 Keycloak 发行包到 bin\keycloak*' }
+    $importDir = if ($keycloak) { Join-Path $keycloak.Directory.Parent.FullName 'data\import' }
+    foreach ($check in @(@('.private ACL', $private), @('Keycloak data\import ACL', $importDir))) {
+        $level = if ($check[1] -and (Test-PrivateDirectoryAcl $check[1])) { 'OK' } else { 'WARN' }
+        Write-Check $level $check[0]
+    }
 
     $cloudflared = Join-Path $bin 'cloudflared.exe'
     if (Test-Path -LiteralPath $cloudflared -PathType Leaf) { Write-Check 'OK' 'cloudflared' '已找到 bin\cloudflared.exe' }
@@ -561,7 +662,7 @@ function Invoke-Doctor {
         Write-Check 'WARN' '配置文件' 'config.json 尚未初始化' $initConfigCommand
     } else {
         $candidateOrigin = ([string]$config.public_url).Trim()
-        $publicOriginValid = Test-PublicOrigin $candidateOrigin
+        $publicOriginValid = (Test-PublicOrigin $candidateOrigin) -and $candidateOrigin -ne $examplePublicUrl
         if ($publicOriginValid) { Write-Check 'OK' 'public_url' 'HTTPS origin 格式有效' }
         else { Write-Check 'WARN' 'public_url' '仍是示例值或格式无效' ($initConfigCommand + ' -BootstrapIdentity') }
     }
@@ -582,7 +683,7 @@ function Invoke-Doctor {
                 Write-Check 'WARN' '身份回调一致性' 'public_url 无效，暂无法比对' ($initConfigCommand + ' -BootstrapIdentity')
             }
         } catch {
-            Write-Check 'FAIL' '身份客户端文件' 'identity-client.json 无法读取' ($initConfigCommand + ' -BootstrapIdentity -Force')
+            Write-Check 'FAIL' '身份客户端文件' 'identity-client.json 无法读取' '.\scripts\init-config.ps1 -RotateIdentity'
         }
     } else {
         Write-Check 'WARN' '身份客户端文件' '.private\identity-client.json 不存在' ($initConfigCommand + ' -BootstrapIdentity')
@@ -600,38 +701,7 @@ function Invoke-Doctor {
         Write-Check 'WARN' 'Owner 登录信息' '.private\owner-login.txt 不存在' ($initConfigCommand + ' -BootstrapIdentity')
     }
 
-    $scopePath = Join-Path $project 'file-scope.json'
-    if (-not (Test-Path -LiteralPath $scopePath -PathType Leaf)) {
-        Write-Check 'WARN' '文件作用域' 'file-scope.json 不存在' '.\scripts\init-config.ps1 -PublicUrl <你的HTTPS域名>'
-    } else {
-        try {
-            $scope = Get-Content -Raw -Encoding UTF8 -LiteralPath $scopePath | ConvertFrom-Json
-            $roots = @()
-            if ($scope.mode -eq 'all_drives') {
-                $roots = @($scope.default_root)
-            } elseif ($scope.roots) {
-                foreach ($root in @($scope.roots)) {
-                    if ($root -is [string]) { $roots += $root }
-                    elseif ($root.path) { $roots += [string]$root.path }
-                }
-            } elseif ($scope.default_root) {
-                $roots = @($scope.default_root)
-            }
-            if (-not $roots.Count) {
-                Write-Check 'WARN' '文件作用域' '未配置可检查的根目录' '.\scripts\init-config.ps1 -PublicUrl <你的HTTPS域名> -Force'
-            } else {
-                $online = 0
-                foreach ($root in $roots) {
-                    $expanded = [Environment]::ExpandEnvironmentVariables([string]$root)
-                    if ($expanded -and (Test-Path -LiteralPath $expanded -PathType Container)) { $online++ }
-                }
-                if ($online -eq $roots.Count) { Write-Check 'OK' '文件作用域' '配置的根目录当前在线' }
-                else { Write-Check 'WARN' '文件作用域' '至少一个配置根目录当前离线' '检查 file-scope.json 中的根目录或重新初始化' }
-            }
-        } catch {
-            Write-Check 'FAIL' '文件作用域' 'file-scope.json 无法读取' '重新运行 scripts\init-config.ps1 -Force'
-        }
-    }
+    Show-EffectiveScope
 
     foreach ($portCheck in @(
         [pscustomobject]@{ Label = 'Identity'; Port = $identityPort },
@@ -645,13 +715,27 @@ function Invoke-Doctor {
             Write-Check 'WARN' ("端口 {0}" -f $portCheck.Port) ($portCheck.Label + ' 未监听') '.\manage.ps1 -Action start'
         }
     }
-    if ((Get-LocalHttpCode "$monitorUrl/api/state") -eq '200') {
-        Write-Check 'OK' 'HUD API' '/api/state 可访问'
+    if ((Get-LocalHttpCode "$monitorUrl/api/health") -eq '200') {
+        Write-Check 'OK' 'HUD API' '/api/health 可访问'
     } else {
-        Write-Check 'WARN' 'HUD API' '/api/state 不可访问' '.\manage.ps1 -Action restart mcp'
+        Write-Check 'WARN' 'HUD API' '/api/health 不可访问' '.\manage.ps1 -Action restart mcp'
     }
-    if (Test-AutostartInstalled) { Write-Check 'OK' '开机自启' "$autostartTaskName 已注册" }
-    else { Write-Check 'WARN' '开机自启' "$autostartTaskName 未注册" '.\manage.ps1 -Action autostart install' }
+    foreach ($svc in $allServices | Where-Object Name -ne 'mcp') {
+        $code = Get-LocalHttpCode $svc.Check
+        if ($code -eq $svc.Http) { Write-Check 'OK' $svc.Subsystem "HTTP $code" }
+        else { Write-Check 'WARN' $svc.Subsystem "HTTP $code" $svc.Repair }
+    }
+    if (-not (Test-AutostartInstalled)) {
+        Write-Check 'WARN' '登录自启' '未注册' '.\manage.ps1 autostart install'
+    } else {
+        try {
+            $xml = & schtasks.exe /Query /TN $autostartTaskName /XML 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-AutostartTarget ([xml]($xml -join [Environment]::NewLine)))) { throw 'target mismatch' }
+            Write-Check 'OK' '登录自启' '登录任务指向当前安装目录'
+        } catch {
+            Write-Check 'WARN' '登录自启' '任务动作、安装目录或登录触发器不匹配' '.\manage.ps1 autostart install'
+        }
+    }
 
     Write-Output ('总结: {0} 项失败，{1} 项警告。' -f $script:doctorFailures, $script:doctorWarnings)
 }

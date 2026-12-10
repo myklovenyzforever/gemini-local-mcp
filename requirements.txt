@@ -7,5 +7,5 @@ httpx2>=2.16.0
 Send2Trash==2.2.0
 pywin32>=311; sys_platform == "win32"
 
-# Native PDF text & bookmark extraction (optional; other 35 tools work without it)
+# Optional PDF extraction for read_document. Inventory: 53 core tools (31 read-only), plus science_connector when available.
 pypdf>=5.0.0

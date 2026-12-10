@@ -6,10 +6,10 @@ import os
 import shutil
 import stat
 import tempfile
-import threading
 import time
 import uuid
-from contextlib import contextmanager, suppress
+import win32event
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +18,7 @@ from typing import Callable, Literal
 from fastmcp.exceptions import ToolError
 from send2trash.win.modern import send2trash
 
-from drive_files import MUTATION_BYTES_LIMIT, ScopedFiles, _norm_prefix
+from drive_files import MUTATION_BYTES_LIMIT, ScopedFiles, _canonical_path, _io_path, _norm_prefix
 
 
 MAX_SNAPSHOTS = 100
@@ -53,12 +53,34 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+def validate_revert_options(paths, dry_run, force) -> None:
+    if paths is not None and (not isinstance(paths, list) or not paths or
+                              any(not isinstance(path, str) or not path.strip() for path in paths)):
+        raise ToolError("paths must be null or a non-empty list of non-empty path strings.")
+    if type(dry_run) is not bool or type(force) is not bool:
+        raise ToolError("dry_run and force must be JSON booleans.")
+
+
+def _recovery(entry: dict) -> tuple[str, str | None]:
+    if entry.get("status") != "created" and not entry.get("before_blob"):
+        if entry.get("missing_before_blob"):
+            return "none", "The indexed earlier-content blob is missing."
+        reason = "Earlier content exceeds 16 MiB." if entry.get("oversize") else "Earlier content is unavailable."
+        return "none", reason
+    if entry.get("status") != "deleted" and not entry.get("after_sha256"):
+        return "partial", "The saved content hash is unavailable for conflict checking."
+    return "full", None
+
+
+def _snapshot_recovery(entries: list[dict], directory_change: bool = False) -> dict:
+    recovery = [_recovery(entry) for entry in entries]
+    states = {state for state, _ in recovery}
+    reasons = dict.fromkeys(reason for _, reason in recovery if reason)
+    if directory_change:
+        states.add("none")
+        reasons["Only file contents are recorded; directory layout is not restored."] = None
+    return {"recoverable": "partial" if len(states) > 1 else next(iter(states), "none"),
+            "reason": " ".join(reasons) or None}
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -72,6 +94,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
             stream.close()
             os.replace(temporary, path)
         finally:
+            stream.close()
             temporary.unlink(missing_ok=True)
 
 
@@ -186,10 +209,21 @@ class CheckpointManager:
         self.index_path = self.root / "index.json"
         self.files = files
         self.on_event = on_event
-        self._lock = threading.RLock()
+        # A second server using the same index must not collect another writer's new blobs.
+        key = hashlib.sha256(_norm_prefix(self.index_path).encode("utf-8")).hexdigest()
+        self._mutex = win32event.CreateMutex(None, False, "Local\\GeminiLocalMcp-checkpoints-" + key)
         self.blobs_dir.mkdir(parents=True, exist_ok=True)
-        if not self.index_path.exists():
-            self._write_index_unlocked([])
+        with self._transaction():
+            if not self.index_path.exists():
+                self._write_index_unlocked([])
+
+    @contextmanager
+    def _transaction(self):
+        win32event.WaitForSingleObject(self._mutex, win32event.INFINITE)
+        try:
+            yield
+        finally:
+            win32event.ReleaseMutex(self._mutex)
 
     def _read_index_unlocked(self) -> list[dict]:
         try:
@@ -199,6 +233,17 @@ class CheckpointManager:
         snapshots = payload.get("snapshots") if isinstance(payload, dict) else None
         if not isinstance(snapshots, list):
             raise ToolError("The checkpoint index is invalid.")
+        # Earlier releases could leave an index pointing at a blob already evicted.
+        missing = {sha for sha in self._referenced_blobs(snapshots) if not self._blob_path(sha).is_file()}
+        for snapshot in snapshots:
+            for entry in snapshot["files"]:
+                for side in ("before", "after"):
+                    if entry.get(side + "_blob") in missing:
+                        entry[side + "_blob"] = None
+                        entry[side + "_available"] = False
+                        entry["missing_" + side + "_blob"] = True
+                entry["recoverable"], entry["reason"] = _recovery(entry)
+            snapshot.update(_snapshot_recovery(snapshot["files"], snapshot.get("directory_change", False)))
         return snapshots
 
     def _write_index_unlocked(self, snapshots: list[dict]) -> None:
@@ -208,6 +253,8 @@ class CheckpointManager:
         _atomic_write(self.index_path, payload)
 
     def _blob_path(self, sha256: str) -> Path:
+        if len(sha256) != 64 or any(char not in "0123456789abcdef" for char in sha256):
+            raise ToolError("Invalid checkpoint blob identifier.")
         return self.blobs_dir / sha256[:2] / sha256
 
     def _store_blob_bytes_unlocked(self, data: bytes) -> str:
@@ -225,10 +272,12 @@ class CheckpointManager:
         with tempfile.NamedTemporaryFile(dir=destination_dir, prefix=".blob-", delete=False) as output:
             temporary = Path(output.name)
             try:
-                with source.open("rb") as stream:
+                with self.files.open_checked(source) as stream:
                     while chunk := stream.read(1024 * 1024):
                         digest.update(chunk)
                         size += len(chunk)
+                        if size > MAX_BLOB_BYTES:
+                            raise ToolError("The checkpoint exceeds the blob storage quota.")
                         output.write(chunk)
                 output.flush()
                 os.fsync(output.fileno())
@@ -269,27 +318,27 @@ class CheckpointManager:
                         referenced.add(sha256)
         return referenced
 
-    def _cleanup_unlocked(self, snapshots: list[dict]) -> list[dict]:
-        snapshots = sorted(snapshots, key=lambda item: item.get("created_ns", 0), reverse=True)[:MAX_SNAPSHOTS]
+    def _commit_index_unlocked(self, snapshots: list[dict]) -> None:
+        snapshots = snapshots[:MAX_SNAPSHOTS]
+        inventory = self._blob_inventory_unlocked()
         while snapshots:
-            inventory = self._blob_inventory_unlocked()
             referenced = self._referenced_blobs(snapshots)
             total = sum(inventory[sha][0] for sha in referenced if sha in inventory)
             if total <= MAX_BLOB_BYTES:
                 break
             snapshots.pop()
-        inventory = self._blob_inventory_unlocked()
+        self._write_index_unlocked(snapshots)
+        # A failed replace leaves the entire previous generation usable. Any new
+        # orphan is collected here after the next successful commit.
         referenced = self._referenced_blobs(snapshots)
         for sha256, (_, _, path) in sorted(inventory.items(), key=lambda item: item[1][1]):
             if sha256 not in referenced:
                 with suppress(OSError):
                     path.unlink()
-        return snapshots
 
     def _discard_checkpoint_unlocked(self, checkpoint_id: str) -> None:
         snapshots = [item for item in self._read_index_unlocked() if item.get("checkpoint_id") != checkpoint_id]
-        snapshots = self._cleanup_unlocked(snapshots)
-        self._write_index_unlocked(snapshots)
+        self._commit_index_unlocked(snapshots)
 
     def _emit(self, event: str, payload: dict) -> None:
         if self.on_event is None:
@@ -299,7 +348,9 @@ class CheckpointManager:
 
     @staticmethod
     def _file_summary(entry: dict) -> dict:
+        recoverable, reason = _recovery(entry)
         return {
+            "recoverable": recoverable, "reason": reason,
             "path": entry.get("path"),
             "status": entry.get("status"),
             "before_bytes": entry.get("before_bytes"),
@@ -315,6 +366,7 @@ class CheckpointManager:
     @classmethod
     def _summary(cls, snapshot: dict) -> dict:
         return {
+            **_snapshot_recovery(snapshot.get("files", []), snapshot.get("directory_change", False)),
             "checkpoint_id": snapshot.get("checkpoint_id"),
             "created_at": snapshot.get("created_at"),
             "tool_name": snapshot.get("tool_name"),
@@ -335,10 +387,10 @@ class CheckpointManager:
         if not isinstance(raw_path, (str, os.PathLike)):
             return None
         try:
-            target = self.files.resolve(os.fspath(raw_path), missing_ok=True)
+            target = self.files.resolve(os.fspath(raw_path), missing_ok=True, missing_parents_ok=change.get("status") == "deleted")
             if self.files._is_excluded(target):
                 return None
-            if target.exists():
+            if _io_path(target).exists():
                 self.files.checked_info(target)
         except (OSError, ToolError):
             return None
@@ -379,10 +431,10 @@ class CheckpointManager:
             "oversize": bool(change.get("oversize")),
         }
 
-    def _persist_snapshot(self, prepared: list[dict], op: str, context: dict | None) -> dict:
+    def _persist_snapshot(self, prepared: list[dict], op: str, context: dict | None, *, directory_change: bool = False) -> dict:
         if not prepared:
             raise ToolError("No valid file changes were supplied for the checkpoint.")
-        with self._lock:
+        with self._transaction():
             old_snapshots = self._read_index_unlocked()
             entries = []
             for item in prepared:
@@ -428,8 +480,11 @@ class CheckpointManager:
                     "added_lines": added,
                     "removed_lines": removed,
                 })
+                entries[-1]["recoverable"], entries[-1]["reason"] = _recovery(entries[-1])
             context = context or {}
             snapshot = {
+                **_snapshot_recovery(entries, directory_change),
+                "directory_change": directory_change,
                 "checkpoint_id": uuid.uuid4().hex,
                 "created_at": _utc_now(),
                 "created_ns": time.time_ns(),
@@ -446,14 +501,8 @@ class CheckpointManager:
             inventory = self._blob_inventory_unlocked()
             referenced = self._referenced_blobs([snapshot])
             if sum(inventory[sha][0] for sha in referenced if sha in inventory) > MAX_BLOB_BYTES:
-                self._cleanup_unlocked(old_snapshots)
                 raise ToolError("The checkpoint exceeds the 256 MiB blob storage quota.")
-            snapshots = self._cleanup_unlocked([snapshot, *old_snapshots])
-            try:
-                self._write_index_unlocked(snapshots)
-            except BaseException:
-                self._cleanup_unlocked(old_snapshots)
-                raise
+            self._commit_index_unlocked([snapshot, *old_snapshots])
             return snapshot
 
     def record_mutation(self, mutation: dict) -> dict | None:
@@ -462,12 +511,14 @@ class CheckpointManager:
         prepared = []
         for change in mutation["changes"]:
             item = self._prepare_mutation_change(change)
-            if item is not None:
-                prepared.append(item)
+            if item is None:
+                raise ToolError("A changed file could not be verified for the checkpoint.")
+            prepared.append(item)
         if not prepared:
             return None
         op = str(mutation.get("op") or "mutation")
-        snapshot = self._persist_snapshot(prepared, op, dict(CURRENT_CALL_CONTEXT.get() or {}))
+        snapshot = self._persist_snapshot(prepared, op, CURRENT_CALL_CONTEXT.get(),
+                                          directory_change=bool(mutation.get("directory_change")))
         self._emit("checkpoint", self._summary(snapshot))
         return snapshot
 
@@ -482,12 +533,12 @@ class CheckpointManager:
             raise ToolError("Use action='list' or action='show'.")
         if not 1 <= limit <= 100:
             raise ToolError("Use a limit between 1 and 100.")
-        with self._lock:
+        with self._transaction():
             snapshots = sorted(self._read_index_unlocked(), key=lambda item: item.get("created_ns", 0), reverse=True)
             if action == "list":
                 selected = snapshots
                 if path:
-                    target = self.files.resolve(path, missing_ok=True)
+                    target = self.files.resolve(path, missing_ok=True, missing_parents_ok=True)
                     key = _norm_prefix(target)
                     selected = [
                         snapshot for snapshot in selected
@@ -502,7 +553,7 @@ class CheckpointManager:
                 raise ToolError("The checkpoint ID is unknown or has expired.")
             entries = list(snapshot.get("files", []))
             if path:
-                target = self.files.resolve(path, missing_ok=True)
+                target = self.files.resolve(path, missing_ok=True, missing_parents_ok=True)
                 key = _norm_prefix(target)
                 entries = [entry for entry in entries if _norm_prefix(Path(entry.get("abs_path", ""))) == key]
                 if not entries:
@@ -544,17 +595,17 @@ class CheckpointManager:
             }
 
     def _current_file_state(self, target: Path) -> tuple[bool, str | None, int | None]:
-        if not target.exists():
+        if not _io_path(target).exists():
             return False, None, None
         info = self.files.checked_info(target)
         if not stat.S_ISREG(info.st_mode):
             raise ToolError(f"Select a regular file for revert: {self.files.display_path(target)}")
-        return True, _sha256_file(target), info.st_size
+        with self.files.open_checked(target) as stream:
+            return True, hashlib.file_digest(stream, "sha256").hexdigest(), os.fstat(stream.fileno()).st_size
 
     @staticmethod
     def _stage_blob(blob_path: Path, destination: Path) -> Path:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".mcp-revert-", delete=False) as output:
+        with tempfile.NamedTemporaryFile(dir=_io_path(destination.parent), prefix=".mcp-revert-", delete=False) as output:
             temporary = Path(output.name)
             try:
                 with blob_path.open("rb") as source:
@@ -587,11 +638,11 @@ class CheckpointManager:
                 if entry.get("before_blob"):
                     temporary = self._stage_blob(self._blob_path(entry["before_blob"]), destination)
                     try:
-                        os.replace(temporary, destination)
+                        os.replace(temporary, _io_path(destination))
                     finally:
                         temporary.unlink(missing_ok=True)
                 else:
-                    destination.unlink(missing_ok=True)
+                    _io_path(destination).unlink(missing_ok=True)
             except (OSError, ToolError) as exc:
                 errors.append(f"Could not roll back revert for {target}: {exc}")
         for directory in reversed(created_dirs):
@@ -612,10 +663,9 @@ class CheckpointManager:
     ) -> dict:
         if not checkpoint_id:
             raise ToolError("Provide checkpoint_id.")
-        if paths is not None and (not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths)):
-            raise ToolError("paths must be a list of non-empty path strings.")
-        with self.files.lock:
-            with self._lock:
+        validate_revert_options(paths, dry_run, force)
+        with self.files.lock, ExitStack() as pins:
+            with self._transaction():
                 snapshots = self._read_index_unlocked()
                 snapshot = next((item for item in snapshots if item.get("checkpoint_id") == checkpoint_id), None)
                 if snapshot is None:
@@ -628,7 +678,7 @@ class CheckpointManager:
                     if not paths:
                         raise ToolError("Select at least one path to revert.")
                     for raw_path in paths:
-                        requested = self.files.resolve(raw_path, missing_ok=True)
+                        requested = self.files.resolve(raw_path, missing_ok=True, missing_parents_ok=True)
                         entry = self._entry_for_path(snapshot, requested)
                         key = _norm_prefix(requested)
                         if key not in seen:
@@ -639,8 +689,9 @@ class CheckpointManager:
 
                 targets: list[tuple[dict, Path]] = []
                 states: dict[str, tuple[bool, str | None, int | None]] = {}
+                verified_states: dict[str, tuple] = {}
                 for entry in selected:
-                    target = self.files.resolve(entry.get("abs_path", ""), missing_ok=True)
+                    target = self.files.resolve(entry.get("abs_path", ""), missing_ok=True, missing_parents_ok=True)
                     if self.files._is_excluded(target):
                         raise ToolError("Access to this protected system or credential path is blocked.")
                     state = self._current_file_state(target)
@@ -653,6 +704,7 @@ class CheckpointManager:
                                 f"Checkpoint conflict for {entry.get('path')}: the file changed after this snapshot. "
                                 "Read the current version and create a new plan, or pass force=True to overwrite it."
                             )
+                        verified_states[_norm_prefix(target)] = self.files._file_state(target, digest=True)
                     if entry.get("status") != "created":
                         if not entry.get("before_blob") or not self._blob_path(entry["before_blob"]).is_file():
                             raise ToolError(f"The earlier content for {entry.get('path')} is unavailable; cannot revert it.")
@@ -680,16 +732,20 @@ class CheckpointManager:
 
                 created_dirs: list[Path] = []
                 staged: dict[str, Path] = {}
+                rechecks = {}
                 pre_snapshot = None
                 try:
                     for entry, target in targets:
                         if entry.get("status") == "created":
+                            if _io_path(target).exists():
+                                rechecks[target] = pins.enter_context(self.files.write_parent(target))
                             continue
                         destination = self.files.resolve_with_parents(
                             str(target), create_parents=True, created_dirs=created_dirs,
                         )
                         if destination != target:
                             raise ToolError("The destination changed while the revert was prepared.")
+                        rechecks[target] = pins.enter_context(self.files.write_parent(destination))
                         staged[_norm_prefix(target)] = self._stage_blob(
                             self._blob_path(entry["before_blob"]), destination,
                         )
@@ -701,7 +757,7 @@ class CheckpointManager:
                         current_source = None
                         if exists:
                             if size is not None and size <= MUTATION_BYTES_LIMIT:
-                                current_data = target.read_bytes()
+                                current_data = self.files.read_bounded(target, MUTATION_BYTES_LIMIT, "The file changed before revert.")
                             else:
                                 current_source = target
                         if entry.get("status") == "created":
@@ -716,8 +772,8 @@ class CheckpointManager:
                                 old_source = None
                             else:
                                 old_data = None
-                                old_source = old_path
-                            inverse_status = "created" if entry.get("status") == "deleted" else "modified"
+                                old_source = _canonical_path(old_path)
+                            inverse_status = "modified" if exists else "created"
                         pre_entries.append({
                             "target": target,
                             "path": entry.get("path"),
@@ -742,12 +798,16 @@ class CheckpointManager:
                     try:
                         with self.files.suppress_mutation_hook():
                             for entry, target in targets:
+                                if target in rechecks:
+                                    rechecks[target]()
+                                if not force:
+                                    self.files._verify_file_state(target, verified_states[_norm_prefix(target)])
                                 if entry.get("status") == "created":
-                                    if target.exists():
-                                        send2trash(str(target))
+                                    if _io_path(target).exists():
+                                        send2trash(str(_io_path(target)))
                                 else:
-                                    temporary = staged.pop(_norm_prefix(target))
-                                    os.replace(temporary, target)
+                                    temporary = staged[_norm_prefix(target)]
+                                    os.replace(temporary, _io_path(target))
                                 committed.append(target)
                     except BaseException as error:
                         rollback_ok, rollback_errors = self._rollback_revert(pre_snapshot, committed, created_dirs)

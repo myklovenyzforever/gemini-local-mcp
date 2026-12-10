@@ -28,10 +28,10 @@ from pywintypes import error as WindowsJobError
 
 from activity_monitor import ActivityHub, ActivityMonitorMiddleware, run_monitor_server
 from connected_app_oauth import ConnectedAppOAuthProxy, GOOGLE_RELAY_HOSTS
-from drive_files import ScopedFiles
+from drive_files import ScopedFiles, validate_scope_roots
 from power_jobs import BackgroundJobManager, launch_shell
-from power_tools import register_power_tools
-from settings import BASE, config_port, load_config, public_origin
+from power_tools import TOOL_ROUTING_TABLE, register_power_tools
+from settings import BASE, check_protected_command, config_port, load_config, public_origin
 
 
 PRIVATE = BASE / ".private"
@@ -53,14 +53,16 @@ class ScopeConfig:
     roots: tuple[Path, ...] = ()
     excluded_paths: tuple[Path, ...] = ()
 
+    def __post_init__(self):
+        validate_scope_roots(self.default_root, self.roots or (self.default_root,), self.all_drives, self.excluded_paths)
+
     @classmethod
     def from_dict(cls, data: dict) -> "ScopeConfig":
         excluded = [_scope_path(item, allow_relative=False) for item in (data.get("excluded_paths") or [])]
 
         if data.get("mode") == "all_drives" or data.get("all_drives") is True:
             excluded.append(BASE)
-            default_candidate = _scope_path(data.get("default_root", "C:/"))
-            default_root = default_candidate.resolve(strict=True) if default_candidate.is_dir() else default_candidate
+            default_root = _scope_path(data.get("default_root", "C:/"), allow_relative=False)
             return cls(default_root=default_root, all_drives=True, excluded_paths=tuple(excluded))
 
         if "roots" in data:
@@ -69,33 +71,43 @@ class ScopeConfig:
                 raise ValueError("roots must be a non-empty list of paths.")
             candidates = [_scope_path(item) for item in raw_roots]
             resolved = {root: root.resolve(strict=True) for root in candidates if root.is_dir()}
-            if not resolved:
-                raise ValueError("At least one authorized root must be an accessible directory.")
             roots = tuple(resolved.get(root, root) for root in candidates)
             for root in roots:
                 if BASE.is_relative_to(root) and BASE != root:
                     excluded.append(BASE)
                 elif root.is_relative_to(BASE) and root != PILOT:
                     raise ValueError("Authorized directory must not point inside the MCP credentials directory.")
-            default_raw = data.get("default_root")
-            if default_raw:
-                default_root = _scope_path(default_raw)
-                if default_root.is_dir():
-                    default_root = default_root.resolve(strict=True)
-            else:
-                default_root = next(iter(resolved.values()))
+            default_root = (_scope_path(data["default_root"]) if "default_root" in data
+                            else next(iter(resolved.values()), roots[0]))
+            if BASE in excluded and default_root.is_relative_to(BASE):
+                raise ValueError(
+                    "default_root cannot point inside the MCP installation directory when a parent root excludes it; "
+                    "configure pilot as the sole root or choose a default_root outside the installation directory."
+                )
             return cls(default_root=default_root, roots=roots, excluded_paths=tuple(excluded))
 
-        root = _scope_path(data["root"]).resolve(strict=True)
-        if BASE.is_relative_to(root):
+        root = _scope_path(data["root"]).resolve()
+        if root.is_relative_to(BASE) and root != PILOT:
+            raise ValueError("Authorized directory must not point inside the MCP credentials directory.")
+        if BASE.is_relative_to(root) and BASE != root:
             excluded.append(BASE)
-        return cls(default_root=root, roots=(root,), excluded_paths=tuple(excluded))
+        default_root = _scope_path(data["default_root"]) if "default_root" in data else root
+        if BASE in excluded and default_root.is_relative_to(BASE):
+            raise ValueError(
+                "default_root cannot point inside the MCP installation directory when a parent root excludes it; "
+                "configure pilot as the sole root or choose a default_root outside the installation directory."
+            )
+        return cls(default_root=default_root, roots=(root,), excluded_paths=tuple(excluded))
 
 
 def _scope_path(value: str, *, allow_relative: bool = True) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("Scope paths must be non-empty strings.")
     path = Path(os.path.expandvars(os.path.expanduser(value)))
+    if re.fullmatch(r"[A-Za-z]:", str(path)):
+        path = Path(path.drive + "\\")
+    if ".." in path.parts or (path.drive and not re.fullmatch(r"[A-Za-z]:", path.drive)):
+        raise ValueError(f"Invalid local scope path: {value}")
     if path.is_absolute():
         return path
     if not allow_relative or path.anchor:
@@ -144,26 +156,10 @@ def build_server_instructions(scope: ScopeConfig) -> str:
         )
 
     return (
-        f"{scope_desc}\n"
-        "Work like a fast, methodical Antigravity coding agent:\n"
-        "1. For multi-step work, publish a live checklist with `task_progress`. Explore with `directory_tree`, "
-        "`search_text` / `search_names` (ripgrep-accelerated), `file_outline`, and batched reads; use `code_intel` "
-        "for symbol definitions, references, and static diagnostics.\n"
-        "2. Prefer read-only `plan_changes` to preview a multi-file diff, then confirm it once with "
-        "`apply_change_plan` and its expected_sha256 for atomic writes. All file writes are automatically snapshotted; "
-        "use `checkpoint_inspect` / `checkpoint_revert` for quick rollback.\n"
-        "3. Validate with `run_checks` for concurrent syntax, test, and build commands. For frontend pages, use "
-        "`browser_inspect` / `browser_act` to verify real rendering, interaction, console errors, and network failures.\n"
-        "4. For complex refactors or cross-review, dispatch a local `subagent_dispatch` to `codex` or `stepcode`, "
-        "then poll with `subagent_status`.\n"
-        "5. Create DOCX/XLSX/PPTX with `write_document` and optionally `office_export`; create HTML/Markdown/SVG/Mermaid "
-        "deliverables and use `artifact_inspect(action='preview', ...)` for live right-panel preview. "
-        "Use `desktop_inspect` / `desktop_act` for safe GUI automation.\n"
-        "6. Use read_document for Office/PDF input, view_image with crop_box for image detail, and capture_screen or "
-        "read_clipboard for other vision input. Use background_job_control/background_job_status for long commands, "
-        "http_fetch/http_download for public web resources, and memory_read/memory_write for reusable notes.\n"
-        "7. Respect safety boundaries: recycle_path uses the Windows Recycle Bin; NTFS symlinks/junctions and protected "
-        "system/credential paths are blocked."
+        f"{scope_desc}\nAntigravity local workflows. Track multi-step work with task_progress.\n"
+        f"{TOOL_ROUTING_TABLE}\n"
+        "Use view_image with crop_box for image details, http_fetch/http_download for public resources, "
+        "background_job_control/background_job_status for long commands, and memory_read/memory_write for notes."
     )
 
 
@@ -176,6 +172,14 @@ def configured_scope() -> ScopeConfig:
 
 def configured_root() -> Path:
     return configured_scope().default_root
+
+
+def scoped_files(scope: ScopeConfig) -> ScopedFiles:
+    excluded = [*scope.excluded_paths, PRIVATE]
+    if scope.all_drives or any(BASE.is_relative_to(path) for path in (scope.roots or (scope.default_root,))):
+        excluded.append(BASE)
+    return ScopedFiles(scope.default_root, all_drives=scope.all_drives,
+                       roots=list(scope.roots) or None, excluded_paths=excluded)
 
 
 @dataclass
@@ -218,15 +222,7 @@ def create_server(
             await asyncio.to_thread(runtime.shutdown, include_jobs=(jobs is None))
 
     mcp = FastMCP("Windows local MCP", instructions=build_server_instructions(scope), auth=auth, middleware=mw, lifespan=lifespan)
-    excluded = [*scope.excluded_paths, PRIVATE]
-    if scope.all_drives or any(BASE.is_relative_to(path) for path in (scope.roots or (scope.default_root,))):
-        excluded.append(BASE)
-    files = ScopedFiles(
-        scope.default_root,
-        all_drives=scope.all_drives,
-        roots=list(scope.roots) if scope.roots else None,
-        excluded_paths=excluded,
-    )
+    files = scoped_files(scope)
     for tool in (
         files.list_directory,
         files.directory_tree,
@@ -273,13 +269,15 @@ def create_server(
                     raise ToolError("python_syntax needs a .py file.")
                 if target.stat().st_size > 10 * 1024 * 1024:
                     raise ToolError("The syntax checker accepts Python files up to 10 MiB.")
-                script = "import sys; compile(sys.stdin.buffer.read(), '<file>', 'exec'); print('Syntax OK')"
+                script = ("import sys\nsource = sys.stdin.buffer.read(10 * 1024 * 1024 + 1)\n"
+                          "if len(source) > 10 * 1024 * 1024: sys.exit('File exceeds 10 MiB')\n"
+                          "compile(source, '<file>', 'exec')\nprint('Syntax OK')")
             else:
                 script = "import hashlib, sys; print(hashlib.file_digest(sys.stdin.buffer, 'sha256').hexdigest())"
             arguments.extend(["-c", script])
 
         try:
-            with (target.open("rb") if target else nullcontext(subprocess.DEVNULL)) as stream:
+            with (files.open_checked(target) if target else nullcontext(subprocess.DEVNULL)) as stream:
                 result = subprocess.run(
                     arguments,
                     stdin=stream,
@@ -307,6 +305,7 @@ def create_server(
         """Run a local Windows PowerShell or cmd command inside an authorized directory, using the configured default root when cwd is omitted. Use for running scripts, tests, git, npm, python, or diagnostics."""
         if not command or not command.strip():
             raise ToolError("Provide a non-empty command.")
+        check_protected_command(command)
         if not 1 <= timeout_sec <= 180:
             raise ToolError("Use timeout_sec between 1 and 180 seconds.")
 
@@ -422,6 +421,7 @@ def production_auth(public_url: str, *, identity_port: int | None = None) -> Con
         gemini_client_id=gemini_client_id,
         upstream_authorization_endpoint=f"{issuer}/protocol/openid-connect/auth",
         upstream_token_endpoint=f"{local_protocol}/token",
+        upstream_revocation_endpoint=f"{local_protocol}/revoke",
         upstream_client_id=client_id,
         upstream_client_secret=client_secret,
         token_verifier=OwnerTokenVerifier(
@@ -471,8 +471,12 @@ def main() -> None:
     choices = parser.add_mutually_exclusive_group()
     choices.add_argument("--public-url", help="HTTPS origin for the Gemini OAuth flow (defaults to config.json)")
     choices.add_argument("--local-test", action="store_true", help="Loopback test on port 17659")
+    choices.add_argument("--print-scope", action="store_true", help="Print the effective file scope for doctor")
     parser.add_argument("--monitor-port", type=int, default=None, help="Loopback port for live activity HUD")
     args = parser.parse_args()
+    if args.print_scope:
+        print(json.dumps(scoped_files(configured_scope()).effective_scope()))
+        return
     if args.local_test:
         token = os.environ.get("GEMINI_MCP_PILOT_TEST_TOKEN")
         if not token or len(token) < 32:
@@ -508,6 +512,7 @@ def main() -> None:
             app_server = create_server(
                 auth, scope, activity_hub=hub, storage_dir=None if args.local_test else PRIVATE, jobs=jobs,
             )
+            app_server._power_runtime.browser.policy.ports.add(port)
             async with (run_monitor_server(hub, monitor_port) if monitor_port else nullcontext()):
                 await app_server.run_http_async(
                     host="127.0.0.1",

@@ -251,7 +251,8 @@ def http_download(
         raise ToolError("Use max_mb between 1 and 200 and timeout_seconds between 1 and 120.")
     limit = max_mb * 1024 * 1024
 
-    with files.staged_file(destination_path, overwrite=overwrite) as (destination, output):
+    checkpoint = {}
+    with files.staged_file(destination_path, overwrite=overwrite, checkpoint=checkpoint) as (destination, output):
         def receive(response: httpx2.Response, current: httpx2.URL, deadline: float) -> dict:
             if not response.is_success:
                 raise ToolError(f"The server returned HTTP {response.status_code}; the file was not downloaded.")
@@ -279,4 +280,4 @@ def http_download(
             }
 
         result = _public_request(url, "GET", headers, timeout_seconds, receive)
-    return result
+    return {**result, "checkpoint": checkpoint}

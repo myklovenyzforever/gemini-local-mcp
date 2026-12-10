@@ -3,5 +3,7 @@
   "mcp_port": 17658,
   "identity_port": 17661,
   "tunnel_metrics_port": 17660,
-  "monitor_port": 17662
+  "monitor_port": 17662,
+  "protected_mode": true,
+  "browser_allowed_origins": []
 }

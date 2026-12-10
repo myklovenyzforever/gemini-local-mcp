@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
-import sys
+import secrets
 import tempfile
 import threading
 import time
@@ -16,10 +15,13 @@ import win32job
 from fastmcp.exceptions import ToolError
 
 from power_jobs import launch_shell
+from protected_windows import NATIVE_WINDOWS, window_policy_payload
+from settings import load_config, protected_mode
 
 
 _BLACKLIST = ("1password", "bitwarden", "keepass", "consent", "credential", "lsass", "regedit")
 _ACTION_TYPES = {"invoke", "click", "set_text", "send_keys", "focus"}
+_SNAPSHOT_TTL = 120
 
 
 def _storage_root(storage_dir: Path) -> Path:
@@ -31,30 +33,22 @@ def _storage_root(storage_dir: Path) -> Path:
     return root
 
 
-def _self_directories() -> list[str]:
-    directories = {Path(__file__).resolve().parent, Path(sys.executable).resolve().parent}
-    venv_root = Path(sys.executable).resolve().parent.parent
-    if venv_root.name.casefold() in {".venv", "venv"}:
-        directories.add(venv_root)
-    return [str(path) for path in directories]
-
-
 def _run_powershell(script: str, payload: dict, *, timeout: float = 15) -> dict:
-    encoded_payload = base64.b64encode(json.dumps(payload, ensure_ascii=True).encode("utf-8")).decode("ascii")
     source = (
         "$ErrorActionPreference = 'Stop'\n"
         "$ProgressPreference = 'SilentlyContinue'\n"
-        f"$request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_payload}')) | ConvertFrom-Json\n"
+        "$inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json\n"
+        "$request = $inputData.request\n"
         "try {\n"
-        "  $result = & {\n" + script + "\n  }\n"
+        "  $result = & ([ScriptBlock]::Create($inputData.script))\n"
         "  [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 12))\n"
         "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }\n"
     )
     process = None
     handle = None
     try:
-        process, handle = launch_shell(source, Path.cwd(), "powershell")
-        stdout, stderr = process.communicate(timeout=timeout)
+        process, handle = launch_shell(source, Path.cwd(), "powershell", pipe_input=True)
+        stdout, stderr = process.communicate(json.dumps({"script": script, "request": payload}).encode("ascii"), timeout=timeout)
     except (OSError, pywintypes.error) as error:
         raise ToolError(f"Could not start the controlled UIAutomation helper: {error}") from None
     except Exception as error:
@@ -93,53 +87,24 @@ class suppress_win32:
         return isinstance(exc, (OSError, pywintypes.error))
 
 
-_UIA_PRELUDE = r"""
+_UIA_PRELUDE = NATIVE_WINDOWS + r"""
+$native = Find-NativeWindow
+$request.hwnd = $native.Hwnd
+if ($request.expected_pid -and $native.Pid -ne $request.expected_pid) { throw 'Stale window owner; take a new snapshot.' }
+function Assert-WindowBinding {
+    if ($request.expires_ms -and [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $request.expires_ms) {
+        throw 'Desktop snapshot expired; take a new snapshot.'
+    }
+    $current = Find-NativeWindow
+    if ($current.Pid -ne $native.Pid -or $current.Image -ne $native.Image -or $current.ClassName -ne $native.ClassName) {
+        throw 'The requested window changed; take a new snapshot.'
+    }
+}
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-$selfDirectories = @($request.self_directories)
-$blacklist = @('1password', 'bitwarden', 'keepass', 'consent', 'credential', 'lsass', 'regedit')
-function Get-ElementProcess($element) {
-    $processId = 0
-    $processName = ''
-    $processPath = ''
-    try { $processId = [int]$element.Current.ProcessId } catch {}
-    try { $processName = [Diagnostics.Process]::GetProcessById($processId).ProcessName } catch {}
-    try { $processPath = [Diagnostics.Process]::GetProcessById($processId).MainModule.FileName } catch {}
-    return @{ process_id = $processId; process_name = $processName; process_path = $processPath }
-}
-function Test-ProtectedWindow($element) {
-    $info = Get-ElementProcess $element
-    $text = (($element.Current.Name + ' ' + $info.process_name + ' ' + $info.process_path)).ToLowerInvariant()
-    foreach ($token in $blacklist) { if ($text.Contains($token)) { return $true } }
-    if ($info.process_id -eq [int]$request.self_pid) { return $true }
-    foreach ($directory in $selfDirectories) {
-        if ($directory -and $info.process_path) {
-            $prefix = $directory.TrimEnd('\') + '\'
-            if ($info.process_path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
-        }
-    }
-    return $false
-}
-function Find-TargetWindow($request) {
-    if ([int64]$request.hwnd -gt 0) {
-        $window = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][int64]$request.hwnd)
-        if ($null -eq $window) { throw 'The requested window handle is unavailable.' }
-        return $window
-    }
-    $title = [string]$request.window_title
-    if (-not $title) { throw 'Provide hwnd or window_title.' }
-    $root = [Windows.Automation.AutomationElement]::RootElement
-    $candidates = @($root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition))
-    $windows = @($candidates | Where-Object {
-        try { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Window' -and -not $_.Current.IsOffscreen } catch { $false }
-    })
-    $exact = @($windows | Where-Object { $_.Current.Name.Equals($title, [StringComparison]::OrdinalIgnoreCase) })
-    if ($exact.Count -eq 1) { return $exact[0] }
-    if ($exact.Count -gt 1) { throw 'More than one window has that exact title; provide hwnd.' }
-    $partial = @($windows | Where-Object { $_.Current.Name.IndexOf($title, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
-    if ($partial.Count -eq 1) { return $partial[0] }
-    if ($partial.Count -gt 1) { throw 'More than one window matches that title; provide hwnd.' }
-    throw 'No visible top-level window matches that title.'
+$window = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$native.Hwnd)
+if ($null -eq $window -or $window.Current.NativeWindowHandle -ne $native.Hwnd -or $window.Current.ProcessId -ne $native.Pid) {
+    throw 'The UI Automation window no longer matches the selected native window.'
 }
 function Get-Bounds($element) {
     try {
@@ -151,34 +116,19 @@ function Get-Bounds($element) {
 """
 
 
-_WINDOWS_SCRIPT = _UIA_PRELUDE + r"""
-$root = [Windows.Automation.AutomationElement]::RootElement
-$candidates = @($root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition))
-$windows = @()
-$blocked = 0
-foreach ($element in $candidates) {
-    try {
-        if ($element.Current.ControlType.ProgrammaticName -ne 'ControlType.Window' -or $element.Current.IsOffscreen) { continue }
-        if (Test-ProtectedWindow $element) { $blocked++; continue }
-        $info = Get-ElementProcess $element
-        $windows += @{
-            hwnd = [int64]$element.Current.NativeWindowHandle
-            title = [string]$element.Current.Name
-            process_id = $info.process_id
-            process_name = $info.process_name
-            bounds = (Get-Bounds $element)
-        }
-    } catch {}
-}
-$sorted = @($windows | Sort-Object -Property title)
-@{ windows = $sorted; blocked_windows = $blocked; count = $sorted.Count }
+_WINDOWS_SCRIPT = NATIVE_WINDOWS + r"""
+$native = @(Get-NativeWindows)
+$windows = @(foreach ($w in $native) {
+    if ($w.Protected -or -not $w.Title) { continue }
+    $r = $w.Bounds
+    @{ hwnd=$w.Hwnd; title=$w.Title; process_id=$w.Pid; process_name=[IO.Path]::GetFileNameWithoutExtension($w.Image)
+       bounds=@($r.Left, $r.Top, ($r.Right - $r.Left), ($r.Bottom - $r.Top)) }
+})
+@{ windows=@($windows | Sort-Object { $_.title }); count=$windows.Count; blocked_windows=@($native | Where-Object Protected).Count }
 """
 
 
 _SNAPSHOT_SCRIPT = _UIA_PRELUDE + r"""
-$window = Find-TargetWindow $request
-if (Test-ProtectedWindow $window) { throw 'This sensitive window is blocked from desktop automation.' }
-$windowInfo = Get-ElementProcess $window
 $maxNodes = [Math]::Max(1, [Math]::Min(500, [int]$request.max_nodes))
 $queue = New-Object 'System.Collections.Generic.Queue[object]'
 $queue.Enqueue(@{ element = $window; depth = 0 })
@@ -196,7 +146,7 @@ while ($queue.Count -gt 0 -and $nodes.Count -lt $maxNodes) {
     foreach ($child in $children) {
         if ($nodes.Count -ge $maxNodes) { break }
         try {
-            if ($child.Current.IsOffscreen) { continue }
+            if ($child.Current.IsOffscreen -or $child.Current.ProcessId -ne $native.Pid) { continue }
             $controlType = [string]$child.Current.ControlType.ProgrammaticName
             $isPassword = [bool]$child.Current.IsPassword
             $name = [string]$child.Current.Name
@@ -233,11 +183,12 @@ while ($queue.Count -gt 0 -and $nodes.Count -lt $maxNodes) {
         } catch {}
     }
 }
+Assert-WindowBinding
 @{
     hwnd = [int64]$window.Current.NativeWindowHandle
     title = [string]$window.Current.Name
-    process_id = $windowInfo.process_id
-    process_name = $windowInfo.process_name
+    process_id = $native.Pid
+    process_name = [IO.Path]::GetFileNameWithoutExtension($native.Image)
     nodes = @($nodes)
     truncated = $queue.Count -gt 0
 }
@@ -246,8 +197,6 @@ while ($queue.Count -gt 0 -and $nodes.Count -lt $maxNodes) {
 
 _ACT_SCRIPT = _UIA_PRELUDE + r"""
 Add-Type -AssemblyName System.Windows.Forms
-$window = Find-TargetWindow $request
-if (Test-ProtectedWindow $window) { throw 'This sensitive window is blocked from desktop automation.' }
 $target = $null
 if ($request.ref) {
     try {
@@ -255,25 +204,26 @@ if ($request.ref) {
         $condition = New-Object -TypeName Windows.Automation.PropertyCondition -ArgumentList ([Windows.Automation.AutomationElement]::RuntimeIdProperty, $ids)
         $target = $window.FindFirst([Windows.Automation.TreeScope]::Subtree, $condition)
     } catch {}
-    if ($null -eq $target -and $request.control_name) {
-        $all = @($window.FindAll([Windows.Automation.TreeScope]::Subtree, [Windows.Automation.Condition]::TrueCondition))
-        $matches = @($all | Where-Object {
-            $_.Current.Name.Equals([string]$request.control_name, [StringComparison]::OrdinalIgnoreCase) -and
-            (-not $request.control_type -or $_.Current.ControlType.ProgrammaticName -eq [string]$request.control_type)
-        })
-        if ($matches.Count -eq 1) { $target = $matches[0] }
+    if ($null -eq $target) {
+        $id = $request.runtime_id -join ','
+        $target = $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.ProcessId -eq $native.Pid -and ($_.GetRuntimeId() -join ',') -eq $id } |
+            Select-Object -First 1
     }
+    if ($null -eq $target) { throw 'The control reference is stale; take a new snapshot.' }
 } elseif ($request.control_name -or $request.control_type) {
     $all = @($window.FindAll([Windows.Automation.TreeScope]::Subtree, [Windows.Automation.Condition]::TrueCondition))
     $matches = @($all | Where-Object {
+        $_.Current.ProcessId -eq $native.Pid -and
         (-not $request.control_name -or $_.Current.Name.Equals([string]$request.control_name, [StringComparison]::OrdinalIgnoreCase)) -and
         (-not $request.control_type -or $_.Current.ControlType.ProgrammaticName -eq [string]$request.control_type)
     })
     if ($matches.Count -eq 1) { $target = $matches[0] }
     elseif ($matches.Count -gt 1) { throw 'More than one control matches; take a snapshot and use its ref.' }
 }
-if ($null -eq $target -and $request.action -eq 'focus') { $target = $window }
-if ($null -eq $target) { throw 'The requested control was not found or is ambiguous; take a new snapshot.' }
+if ($null -eq $target -and $request.action -eq 'focus' -and -not ($request.control_type -or $request.control_name)) { $target = $window }
+if ($null -eq $target -or $target.Current.ProcessId -ne $native.Pid) { throw 'The requested control was not found or is ambiguous; take a new snapshot.' }
+Assert-WindowBinding
 $action = [string]$request.action
 $method = ''
 switch ($action) {
@@ -289,6 +239,7 @@ switch ($action) {
         $method = 'ValuePattern.SetValue'
     }
     'send_keys' {
+        if ($request.protected_mode) { throw 'Global SendKeys is unavailable in protected mode.' }
         $target.SetFocus()
         [Windows.Forms.SendKeys]::SendWait([string]$request.keys)
         $method = 'SendKeys'
@@ -307,6 +258,7 @@ switch ($action) {
             if ($state -eq [Windows.Automation.ExpandCollapseState]::Collapsed) { $expand.Expand() } else { $expand.Collapse() }
             $method = 'ExpandCollapsePattern'
         } else {
+            if ($request.protected_mode) { throw 'This control has no bound UI Automation click pattern.' }
             Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -350,7 +302,8 @@ class DesktopAutomator:
         self._prefs_path = self.storage_dir / "desktop-prefs.json"
         self._on_event = on_event
         self._lock = threading.RLock()
-        self._refs: dict[str, dict] = {}
+        self._snapshots: dict[str, dict] = {}
+        self._protected_mode = protected_mode(load_config())
 
     def _emit(self, state: dict) -> None:
         if self._on_event is None:
@@ -365,7 +318,7 @@ class DesktopAutomator:
             data = json.loads(self._prefs_path.read_text(encoding="utf-8-sig"))
             return data.get("enabled") is True if isinstance(data, dict) else False
         except FileNotFoundError:
-            return True
+            return False
         except (OSError, ValueError):
             return False
 
@@ -380,7 +333,10 @@ class DesktopAutomator:
                 stream.write(json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, self._prefs_path)
+            with self._lock:
+                os.replace(temporary, self._prefs_path)
+                if not enabled:
+                    self._snapshots.clear()
         except OSError as error:
             raise ToolError(f"Could not persist the desktop automation emergency switch: {error}") from None
         finally:
@@ -393,12 +349,12 @@ class DesktopAutomator:
 
     def _payload(self, **values: Any) -> dict:
         return {
-            **values,
-            "self_pid": os.getpid(),
-            "self_directories": _self_directories(),
             "hwnd": 0,
             "window_title": "",
             "max_nodes": 150,
+            **values,
+            **window_policy_payload(),
+            "protected_mode": self._protected_mode,
         }
 
     @staticmethod
@@ -410,7 +366,7 @@ class DesktopAutomator:
 
     def inspect(
         self, action: Literal["windows", "snapshot"] = "windows", window_title: str | None = None,
-        hwnd: int | None = None, max_nodes: int = 150,
+        hwnd: int | None = None, max_nodes: int = 150, *, session_id: str = "local",
     ) -> dict:
         if action not in {"windows", "snapshot"}:
             raise ToolError("Unsupported desktop inspection action.")
@@ -423,24 +379,33 @@ class DesktopAutomator:
             return _run_powershell(_WINDOWS_SCRIPT, self._payload())
         if hwnd is None and not window_title:
             raise ToolError("snapshot requires hwnd or window_title.")
-        result = _run_powershell(_SNAPSHOT_SCRIPT, self._payload(hwnd=hwnd, window_title=window_title, max_nodes=max_nodes))
         with self._lock:
-            self._refs.clear()
+            if not self.is_enabled():
+                raise ToolError("桌面自动化当前已在托盘/工作台暂停")
+            result = _run_powershell(_SNAPSHOT_SCRIPT, self._payload(hwnd=hwnd, window_title=window_title, max_nodes=max_nodes))
+            if not result.get("hwnd") or (hwnd and result["hwnd"] != hwnd) or not result.get("process_id"):
+                raise ToolError("The requested window changed; take a new snapshot.")
+            snapshot_id = secrets.token_hex(16)
+            refs = {}
             for node in result.get("nodes", []):
-                ref = node.get("ref")
-                if ref:
-                    self._refs[str(ref)] = {
-                        "hwnd": node.get("hwnd"), "runtime_id": node.get("runtime_id"),
-                        "control_name": node.get("name", ""), "control_type": node.get("control_type"),
-                        "is_password": node.get("is_password", False),
-                    }
+                if node.get("ref"):
+                    if node.get("hwnd") != result["hwnd"] or not node.get("runtime_id"):
+                        raise ToolError("The control does not belong to this window snapshot.")
+                    node["ref"] = f"u{snapshot_id}-{node['ref']}"
+                    refs[node["ref"]] = node["runtime_id"]
+            self._snapshots = {key: value for key, value in self._snapshots.items() if value["until"] > time.monotonic()}
+            self._snapshots[session_id] = {
+                "snapshot_id": snapshot_id, "hwnd": result["hwnd"], "pid": result["process_id"], "refs": refs,
+                "until": time.monotonic() + _SNAPSHOT_TTL, "expires_ms": int((time.time() + _SNAPSHOT_TTL) * 1000),
+            }
+            result.update(session_id=session_id, snapshot_id=snapshot_id)
         return result
 
     def act(
         self, action: Literal["invoke", "click", "set_text", "send_keys", "focus"],
         hwnd: int | None = None, window_title: str | None = None, ref: str | None = None,
         control_name: str | None = None, control_type: str | None = None,
-        text: str | None = None, keys: str | None = None,
+        text: str | None = None, keys: str | None = None, *, session_id: str = "local",
     ) -> dict:
         if not self.is_enabled():
             raise ToolError("桌面自动化当前已在托盘/工作台暂停")
@@ -449,14 +414,8 @@ class DesktopAutomator:
         self._guard_title(window_title)
         if hwnd is not None and (type(hwnd) is not int or hwnd <= 0):
             raise ToolError("hwnd must be a positive integer window handle.")
-        if ref:
-            with self._lock:
-                cached = self._refs.get(ref)
-            if cached is None:
-                raise ToolError(f"Desktop control reference {ref!r} is stale; take a new snapshot.")
-            hwnd = hwnd or cached.get("hwnd")
-            control_name = control_name or cached.get("control_name")
-            control_type = control_type or cached.get("control_type")
+        if action == "send_keys" and self._protected_mode:
+            raise ToolError("Global SendKeys is unavailable in protected mode. Use set_text on a bound control.")
         if action != "focus" and not ref and not control_name and not control_type:
             raise ToolError("Provide ref, control_name, or control_type for this action.")
         if action == "set_text" and text is None:
@@ -467,11 +426,20 @@ class DesktopAutomator:
             raise ToolError("send_keys requires keys.")
         if keys is not None and len(keys) > 256:
             raise ToolError("Desktop key input is too long.")
-        payload = self._payload(
-            action=action, hwnd=hwnd, window_title=window_title, ref=ref,
-            control_name=control_name, control_type=control_type, text=text, keys=keys,
-            runtime_id=(cached or {}).get("runtime_id"),
-        )
-        result = _run_powershell(_ACT_SCRIPT, payload)
+        with self._lock:
+            if not self.is_enabled():
+                raise ToolError("桌面自动化当前已在托盘/工作台暂停")
+            binding = {}
+            if ref:
+                snapshot = self._snapshots.get(session_id)
+                if (not snapshot or snapshot["until"] <= time.monotonic() or ref not in snapshot["refs"]
+                        or hwnd is not None and hwnd != snapshot["hwnd"]):
+                    raise ToolError("Desktop control reference is stale or belongs to another window or session.")
+                hwnd = snapshot["hwnd"]
+                binding = {"runtime_id": snapshot["refs"][ref], "expected_pid": snapshot["pid"],
+                           "expires_ms": snapshot["expires_ms"]}
+            payload = self._payload(action=action, hwnd=hwnd, window_title=window_title, ref=ref,
+                                    control_name=control_name, control_type=control_type, text=text, keys=keys, **binding)
+            result = _run_powershell(_ACT_SCRIPT, payload)
         self._emit(result)
         return result
