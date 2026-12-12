@@ -5,7 +5,9 @@
 | 任务或结果 | 工具与下一步 |
 | --- | --- |
 | 定位代码 | `search_text` → `code_intel` 查定义或引用 → `read_files_batch` 读命中行。 |
-| 修改与验证 | 单文件用 `edit_text`。跨文件用 `plan_changes` → 核对 diff → `apply_change_plan` → `run_checks`。 |
+| 修改与验证 | 单文件用 `edit_text`。跨文件用 `plan_changes` → 核对 diff → `apply_change_plan`；可传 `verify_commands` 写后自动校验，失败时按需 `rollback_on_verify_failure=True` 完整回滚。 |
+| 精简编程 lean_coding | 仅暴露 14 个核心工具（8 只读），覆盖定位、审查、批量修改、计划应用、校验与回滚；缺工具时由用户切换其他档位。 |
+| 工作区作用域 | 用只读资源 `mcp://workspace/status` 查看 `active_workspace` / `narrowed`；沙箱仅由托盘或工作台 `/api/settings` 切换，0ms 生效且只收窄不扩权。 |
 | 审查与回滚 | 核对写入结果的 `checkpoint_id` 和 `recoverable`，用 `checkpoint_inspect` 审查，再对可恢复文件调用 `checkpoint_revert`。 |
 | 隔离编码 | `subagent_dispatch` 启动 worktree_code → `subagent_status` → review_worktree → apply_worktree 或 discard_worktree。 |
 | 科研办公 office_research | `read_document` 按 next_row / next_page 分页 → `write_document` → 按需 `office_export` → `artifact_inspect(action="preview")` 验收。 |
@@ -21,7 +23,7 @@
 - `checkpoint_inspect(action="list"|"show", checkpoint_id=None, path=None, limit=30)`（只读）：列出自动保存的写前/写后时光机快照，或查看指定快照的统一 Diff 与双栏红绿对比行数据。
 - `checkpoint_revert(checkpoint_id, paths=None, dry_run=False, force=False)`：一键整轮或按单文件无损回滚到修改前版本（新建文件自动移入回收站，回滚前自动生成 `pre_revert` 防悔快照，默认开启 SHA-256 外部修改冲突保护）。
 - `plan_changes(operations, title="")`（只读）：在内存中预演最多 20 项跨文件新增/局部编辑/回收站删除（`op="write"|"edit"|"recycle"`），返回完整 Diff、`plan_id` 与 `expected_sha256`，零磁盘改动、免确认弹窗。
-- `apply_change_plan(plan_id, expected_sha256)`：校验全部目标文件未被外部改动后，单次确认原子落盘整个变更计划并生成时光机快照。
+- `apply_change_plan(plan_id, expected_sha256, verify_commands=None, verify_shell="powershell"|"cmd", verify_timeout_sec=60, rollback_on_verify_failure=False)`：校验全部目标文件未被外部改动后，单次确认原子落盘整个变更计划并生成时光机快照。写后校验命令会先做危险命令与 cwd 预检查；失败且开启回滚时恢复原文件并清理新建文件。
 - `run_checks(commands, shell="powershell"|"cmd", timeout_sec=60)`：在 Windows Job Object 沙箱中并行执行最多 8 条检查命令（`commands=[{"name": "syntax", "command": "...", "cwd": "..."}]`），汇总通过率、耗时与输出。
 
 ## 二、代码检索、语义分析与文件只读探索（12 项，`readOnlyHint: true`）
@@ -65,7 +67,7 @@
 
 ## 六、精准编辑、文件管理与安全归档（10 项）
 - `edit_text(path, edits=[...], expected_sha256=None, dry_run=False)`：单文件精准局部替换并返回 diff。
-- `apply_edits(files=[...], dry_run=False)`：单次原子修改或新建最多 15 个文件（失败自动全量回滚）。
+- `apply_edits(files=[...], dry_run=False, verify_commands=None, verify_shell="powershell"|"cmd", verify_timeout_sec=60, rollback_on_verify_failure=False)`：单次原子修改或新建最多 15 个文件（写入失败自动全量回滚）。可选写后自动校验；`dry_run=True` 仅预演不执行检查，校验失败默认保留修改并返回日志，开启回滚时恢复修改/新建文件与新建目录。
 - `write_text(path, text, overwrite=True, expected_sha256=None, create_parents=True)`：新建或覆盖 UTF-8 文本文件。
 - `write_file_chunk(path, base64_data, offset=0, expected_sha256=None, overwrite=True)`：Base64 分块写入二进制文件。
 - `create_directory(path, parents=True)`、`copy_path(source, destination)`、`move_path(source, destination)`、`recycle_path(path)`（移入回收站）。

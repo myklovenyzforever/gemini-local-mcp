@@ -28,7 +28,7 @@ from pywintypes import error as WindowsJobError
 
 from activity_monitor import ActivityHub, ActivityMonitorMiddleware, run_monitor_server
 from connected_app_oauth import ConnectedAppOAuthProxy, GOOGLE_RELAY_HOSTS
-from drive_files import ScopedFiles, validate_scope_roots
+from drive_files import FileEditOp, ScopedFiles, validate_scope_roots
 from power_jobs import BackgroundJobManager, launch_shell
 from power_tools import TOOL_ROUTING_TABLE, register_power_tools
 from settings import BASE, check_protected_command, config_port, load_config, public_origin
@@ -223,6 +223,7 @@ def create_server(
 
     mcp = FastMCP("Windows local MCP", instructions=build_server_instructions(scope), auth=auth, middleware=mw, lifespan=lifespan)
     files = scoped_files(scope)
+    file_scope = files
     for tool in (
         files.list_directory,
         files.directory_tree,
@@ -239,9 +240,22 @@ def create_server(
     for tool in (files.create_directory, files.copy_path):
         mcp.tool(tool, annotations={"destructiveHint": False, "openWorldHint": False})
 
+    @mcp.tool(annotations={"destructiveHint": True, "openWorldHint": False})
+    def apply_edits(
+        files: list[FileEditOp], dry_run: bool = False,
+        verify_commands: list[dict] | None = None,
+        verify_shell: Literal["powershell", "cmd"] = "powershell",
+        verify_timeout_sec: int = 60,
+        rollback_on_verify_failure: bool = False,
+    ) -> dict:
+        """Atomically edit or create up to 15 files, optionally verify and roll back on failure."""
+        return file_scope.apply_edits(
+            files, dry_run, verify_commands, verify_shell,
+            verify_timeout_sec, rollback_on_verify_failure,
+        )
+
     for tool in (
         files.edit_text,
-        files.apply_edits,
         files.write_text,
         files.write_file_chunk,
         files.move_path,

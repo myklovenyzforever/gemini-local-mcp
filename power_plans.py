@@ -273,9 +273,19 @@ class PlanManager:
                 "Run plan_changes again before applying."
             )
 
-    def apply_change_plan(self, plan_id: str, expected_sha256: str) -> dict:
+    def apply_change_plan(
+        self, plan_id: str, expected_sha256: str,
+        verify_commands: list[dict] | None = None,
+        verify_shell: Literal["powershell", "cmd"] = "powershell",
+        verify_timeout_sec: int = 60,
+        rollback_on_verify_failure: bool = False,
+    ) -> dict:
         if not isinstance(plan_id, str) or not plan_id or not isinstance(expected_sha256, str):
             raise ToolError("Provide plan_id and expected_sha256.")
+        if type(rollback_on_verify_failure) is not bool:
+            raise ToolError("rollback_on_verify_failure must be true or false.")
+        if verify_commands is not None:
+            prepare_checks(self.files, verify_commands, verify_shell, verify_timeout_sec)
         with self._lock:
             plan = self._plans.get(plan_id)
         if plan is None:
@@ -372,15 +382,41 @@ class PlanManager:
                 }
                 for entry in plan["files"]
             ]
-            self._emit_plan(plan, applied=True)
-            return {
+            verification = None
+            rolled_back = False
+            rollback_error = None
+            applied = True
+            if verify_commands is not None:
+                verification = run_checks(self.files, verify_commands, verify_shell, verify_timeout_sec)
+                if not verification["all_passed"] and rollback_on_verify_failure:
+                    rollback_errors: list[str] = []
+                    for entry in reversed(committed):
+                        try:
+                            if entry["original"] is None:
+                                _io_path(entry["target"]).unlink(missing_ok=True)
+                            else:
+                                _atomic_restore_bytes(entry["target"], entry["original"])
+                        except (OSError, ToolError) as error:
+                            rollback_errors.append(f"{entry['path']}: {error}")
+                    rolled_back = not rollback_errors
+                    applied = bool(rollback_errors)
+                    rollback_error = "; ".join(rollback_errors) if rollback_errors else None
+            self._emit_plan(plan, applied=applied)
+            result = {
                 "plan_id": plan["plan_id"],
                 "plan_sha256": plan["plan_sha256"],
-                "applied": True,
+                "applied": applied,
                 "file_count": len(results),
                 "results": results,
                 "checkpoint_id": checkpoint["checkpoint_id"] if checkpoint is not None else None,
             }
+            if verification is not None:
+                result.update({
+                    "verification": verification,
+                    "rolled_back": rolled_back,
+                    "rollback_error": rollback_error,
+                })
+            return result
 
 
 class _BoundedOutput:
@@ -479,17 +515,18 @@ def _run_one_check(item: dict, work_dir: Path, shell: str, timeout_sec: int) -> 
     }
 
 
-def run_checks(
+def prepare_checks(
     files: ScopedFiles,
     commands: list[dict],
     shell: Literal["powershell", "cmd"] = "powershell",
     timeout_sec: int = 60,
-) -> dict:
+) -> list[tuple[dict, Path]]:
+    """Validate every check before a mutation is allowed to touch disk."""
     if not isinstance(commands, list) or not 1 <= len(commands) <= 8:
         raise ToolError("Provide between 1 and 8 check commands.")
     if shell not in ("powershell", "cmd"):
         raise ToolError("shell must be 'powershell' or 'cmd'.")
-    if not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 180:
+    if type(timeout_sec) is not int or not 1 <= timeout_sec <= 180:
         raise ToolError("Use timeout_sec between 1 and 180 seconds.")
     prepared: list[tuple[dict, Path]] = []
     for index, item in enumerate(commands, start=1):
@@ -505,9 +542,18 @@ def run_checks(
         if not isinstance(cwd, str):
             raise ToolError(f"Check #{index}: cwd must be a string.")
         check_protected_command(command)
-        work_dir = files.resolve(cwd, allow_root=True)
-        files.checked_directory(work_dir)
+        work_dir = files.directory_path(cwd)
         prepared.append(({"name": name.strip(), "command": command}, work_dir))
+    return prepared
+
+
+def run_checks(
+    files: ScopedFiles,
+    commands: list[dict],
+    shell: Literal["powershell", "cmd"] = "powershell",
+    timeout_sec: int = 60,
+) -> dict:
+    prepared = prepare_checks(files, commands, shell, timeout_sec)
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=len(prepared)) as executor:
         futures = [executor.submit(_run_one_check, item, work_dir, shell, timeout_sec) for item, work_dir in prepared]
@@ -516,6 +562,7 @@ def run_checks(
     return {
         "passed": passed_count,
         "passed_count": passed_count,
+        "all_passed": passed_count == len(results),
         "total": len(results),
         "duration_ms": int((time.monotonic() - started) * 1000),
         "results": results,

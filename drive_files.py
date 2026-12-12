@@ -19,7 +19,7 @@ from ctypes import wintypes
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
-from typing import Callable, TypedDict
+from typing import Callable, Literal, TypedDict
 
 from fastmcp.exceptions import ToolError
 from send2trash.win.modern import send2trash
@@ -370,7 +370,14 @@ class ScopedFiles:
         self.multi_root = self.all_drives or self.roots != [self.root]
         protected = _builtin_protected_paths().union(excluded_paths or ())
         self._excluded_norms = sorted({prefix for path in protected for prefix in _scope_prefixes(path)})
-        self.lock = threading.Lock()
+        self._base_default_root = self.root
+        self._base_all_drives = bool(self.all_drives)
+        self._base_roots = tuple(self.roots)
+        self._base_canonical_roots = self._canonical_roots
+        self._base_excluded_paths = tuple(Path(path).absolute() for path in (excluded_paths or ()))
+        self._base_excluded_norms = tuple(self._excluded_norms)
+        self._active_workspace: Path | None = None
+        self.lock = threading.RLock()
         self._hook_lock = threading.RLock()
         self._hook_local = threading.local()
         self._mutation_hook: Callable[[dict], dict | None] | None = None
@@ -380,19 +387,67 @@ class ScopedFiles:
         if _io_path(self.root).is_dir():
             self.checked_directory(self.root)
 
+    def get_active_workspace(self) -> str | None:
+        with self.lock:
+            return str(self._active_workspace) if self._active_workspace is not None else None
+
+    def set_active_workspace(self, path: str | None) -> dict:
+        """Narrow the live scope to one baseline-authorized directory, or restore it."""
+        if path is not None and not isinstance(path, str):
+            raise ToolError("active_workspace must be a directory path string or null.")
+        if path is None or not path.strip():
+            with self.lock:
+                self._active_workspace = None
+                return self.effective_scope()
+        base, parts = self._select_base_and_parts(path.strip(), allow_root=True, baseline_only=True)
+        target = self._resolve_parts(base, parts, missing_ok=False, enforce_workspace=False)
+        self.checked_directory(target)
+        self._check_not_excluded(target)
+        if any(part.casefold() in {".private", "geminilocalmcp"} for part in target.parts):
+            raise ToolError("The active workspace cannot be a protected runtime or private directory.")
+        with self.lock:
+            self._active_workspace = target
+            return self.effective_scope()
+
+    def directory_path(self, path: str = "") -> Path:
+        target = self.resolve(path, allow_root=True)
+        self.checked_directory(target)
+        return target
+
+    def _workspace_snapshot(self) -> Path | None:
+        with self.lock:
+            return self._active_workspace
+
+    def _check_workspace(self, path: Path, active: Path | None) -> None:
+        current = self._workspace_snapshot()
+        for workspace in (active, current):
+            if workspace is not None and not path.is_relative_to(workspace):
+                raise ToolError(f"Path is outside the locked workspace sandbox: {workspace}")
+
     def _is_excluded(self, path: Path) -> bool:
-        return _protected_path(path, self._excluded_norms)
+        return _protected_path(path, self._base_excluded_norms)
 
     def effective_scope(self) -> dict:
-        return {
-            "default_root": str(self.root), "all_drives": self.all_drives,
-            "roots": [str(root) for root in (list_mounted_drives() if self.all_drives else self.roots)],
-            "available_roots": [str(root) for root in self._active_roots()],
-            "protected_paths": list(self._excluded_norms),
-            "protected_patterns": [*(f"*:\\{name}" for name in _DRIVE_PROTECTIONS),
-                                   *(f"**/{name}" for name in sorted(_CREDENTIAL_DIRS)),
-                                   *(f"**/{name}" for name in _PROTECTED_SUFFIXES)],
-        }
+        with self.lock:
+            active = self._active_workspace
+            base_roots = [str(root) for root in (
+                list_mounted_drives() if self._base_all_drives else self._base_roots
+            )]
+            return {
+                "default_root": str(active or self._base_default_root),
+                "all_drives": False if active is not None else self._base_all_drives,
+                "roots": [str(active)] if active is not None else base_roots,
+                "available_roots": [str(active)] if active is not None else [str(root) for root in self._active_roots()],
+                "active_workspace": str(active) if active is not None else None,
+                "narrowed": active is not None,
+                "base_default_root": str(self._base_default_root),
+                "base_roots": [str(root) for root in self._base_roots],
+                "base_all_drives": self._base_all_drives,
+                "protected_paths": list(self._base_excluded_norms),
+                "protected_patterns": [*(f"*:\\{name}" for name in _DRIVE_PROTECTIONS),
+                                       *(f"**/{name}" for name in sorted(_CREDENTIAL_DIRS)),
+                                       *(f"**/{name}" for name in _PROTECTED_SUFFIXES)],
+            }
 
     def _contains_excluded(self, path: Path) -> bool:
         if not self._excluded_norms:
@@ -431,7 +486,11 @@ class ScopedFiles:
         ):
             raise ToolError("The path contains an unsupported Windows component.")
 
-    def _select_base_and_parts(self, path: str, *, allow_root: bool) -> tuple[Path, tuple[str, ...]]:
+    def _select_base_and_parts(
+        self, path: str, *, allow_root: bool, baseline_only: bool = False,
+    ) -> tuple[Path, tuple[str, ...]]:
+        if not isinstance(path, str):
+            raise ToolError("Use a string path.")
         if path.startswith(("\\\\", "//")):
             raise ToolError("UNC and device paths are not supported. Use a local drive path such as C:\\.")
         normalized = f"{path[0].upper()}:\\" if _DRIVE_ONLY_RE.match(path) else path
@@ -439,20 +498,22 @@ class ScopedFiles:
             raise ToolError("Use an absolute drive path with a backslash, such as C:\\folder.")
 
         requested = Path(normalized)
+        active = None if baseline_only else self._workspace_snapshot()
         if not requested.anchor:
             if not requested.parts and not allow_root:
                 raise ToolError("Select a file or subdirectory, rather than the drive or root.")
-            if not _io_path(self.root).is_dir():
-                raise ToolError(f"Default root {self.root} is unavailable. Provide an explicit mounted drive path within scope.")
-            requested = self.root / requested
+            relative_base = active or self._base_default_root
+            if not _io_path(relative_base).is_dir():
+                raise ToolError(f"Default root {relative_base} is unavailable. Provide an explicit mounted drive path within scope.")
+            requested = relative_base / requested
         if not requested.is_absolute() or not _DRIVE_ONLY_RE.fullmatch(requested.drive):
             raise ToolError("Use an absolute path with an explicit drive letter.")
-        if self.all_drives:
+        if self._base_all_drives:
             base = Path(requested.anchor)
             if not os.path.isdir(base):
                 raise self._offline_drive_error(base, requested.relative_to(base).parts)
         else:
-            base = next((root for root in self.roots if requested.is_relative_to(root)), None)
+            base = next((root for root in self._base_roots if requested.is_relative_to(root)), None)
             if base is None:
                 raise ToolError("Use a path within an authorized drive or directory.")
             if not _io_path(base).is_dir():
@@ -485,12 +546,18 @@ class ScopedFiles:
         base, parts = self._select_base_and_parts(path, allow_root=allow_root)
         return self._resolve_parts(base, parts, missing_ok=missing_ok, missing_parents_ok=missing_parents_ok)
 
-    def _resolve_parts(self, base: Path, parts: tuple[str, ...], *, missing_ok: bool, missing_parents_ok: bool = False) -> Path:
+    def _resolve_parts(
+        self, base: Path, parts: tuple[str, ...], *, missing_ok: bool, missing_parents_ok: bool = False,
+        enforce_workspace: bool = True,
+    ) -> Path:
+        active = self._workspace_snapshot()
         self.checked_directory(base)
         target = base
         for index, part in enumerate(parts):
             target /= part
             self._check_not_excluded(target)
+            if enforce_workspace:
+                self._check_workspace(target, active)
             last = index == len(parts) - 1
             try:
                 info = self.checked_info(target)
@@ -498,10 +565,14 @@ class ScopedFiles:
                 if missing_ok and (last or missing_parents_ok):
                     target = target.joinpath(*parts[index + 1:])
                     self._check_not_excluded(target)
+                    if enforce_workspace:
+                        self._check_workspace(target, active)
                     return target
                 raise ToolError("The path or its parent directory does not exist.") from None
             if not last and not stat.S_ISDIR(info.st_mode):
                 raise ToolError("The parent must be a directory.")
+        if enforce_workspace:
+            self._check_workspace(target, active)
         return target
 
     def resolve_with_parents(
@@ -510,11 +581,13 @@ class ScopedFiles:
         if not create_parents:
             return self.resolve(path, missing_ok=True)
         base, parts = self._select_base_and_parts(path, allow_root=False)
+        active = self._workspace_snapshot()
         self.checked_directory(base)
         target = base
         for index, part in enumerate(parts):
             target /= part
             self._check_not_excluded(target)
+            self._check_workspace(target, active)
             last = index == len(parts) - 1
             try:
                 info = self.checked_info(target)
@@ -528,6 +601,7 @@ class ScopedFiles:
                 info = self.checked_info(target)
             if not last and not stat.S_ISDIR(info.st_mode):
                 raise ToolError("The parent must be a directory.")
+        self._check_workspace(target, active)
         return target
 
     def file_path(self, path: str) -> Path:
@@ -538,9 +612,10 @@ class ScopedFiles:
 
     def _verify_handle(self, handle: int, expected: Path, *, directory: bool) -> tuple[int, int, int]:
         final, info = _handle_details(handle)
-        if not self.all_drives and not any(final.is_relative_to(root) for root in self._canonical_roots):
+        if not self._base_all_drives and not any(final.is_relative_to(root) for root in self._base_canonical_roots):
             raise ToolError("The opened handle is outside the authorized roots.")
         self._check_not_excluded(final)
+        self._check_workspace(final, None)
         if final != _canonical_path(expected, strict=True) or info.attributes & REPARSE:
             raise ToolError("The opened path changed or is a reparse point.")
         if bool(info.attributes & stat.FILE_ATTRIBUTE_DIRECTORY) != directory or (not directory and info.links != 1):
@@ -815,7 +890,7 @@ class ScopedFiles:
         }
 
     def _active_roots(self) -> list[Path]:
-        roots = list_mounted_drives() if self.all_drives else [r for r in self.roots if _io_path(r).is_dir()]
+        roots = list_mounted_drives() if self._base_all_drives else [r for r in self._base_roots if _io_path(r).is_dir()]
         return [root for root in roots if not self._is_excluded(root)]
 
     def list_directory(self, path: str = "", offset: int = 0, limit: int = 100) -> dict:
@@ -823,7 +898,7 @@ class ScopedFiles:
         if offset < 0 or not 1 <= limit <= 200:
             raise ToolError("Use a nonnegative offset and a limit from 1 to 200.")
 
-        if path == "" and self.multi_root:
+        if path == "" and self.multi_root and self._workspace_snapshot() is None:
             drives = self._active_roots()
             entries = [{"name": str(d), "kind": "drive", "size": None, "modified_utc": None} for d in drives]
             page = entries[offset : offset + limit]
@@ -908,7 +983,7 @@ class ScopedFiles:
                 if is_dir and depth < depth_limit:
                     walk(child_path, depth + 1, depth_limit)
 
-        if path == "" and self.multi_root:
+        if path == "" and self.multi_root and self._workspace_snapshot() is None:
             lines.append("Drives")
             root_depth_limit = min(max_depth, 2)
             for drv in self._active_roots():
@@ -1595,10 +1670,21 @@ class ScopedFiles:
             "diff": _unified_diff(shown, before, after),
         }
 
-    def apply_edits(self, files: list[FileEditOp], dry_run: bool = False) -> dict:
+    def apply_edits(
+        self, files: list[FileEditOp], dry_run: bool = False,
+        verify_commands: list[dict] | None = None,
+        verify_shell: Literal["powershell", "cmd"] = "powershell",
+        verify_timeout_sec: int = 60,
+        rollback_on_verify_failure: bool = False,
+    ) -> dict:
         """Atomically edit or create up to 15 files in ONE call (minimizes confirmation prompts). Each entry takes path and either edits (list of target/replacement hunks) or create_text."""
         if not files or len(files) > 15:
             raise ToolError("Provide between 1 and 15 file operations.")
+        if type(rollback_on_verify_failure) is not bool:
+            raise ToolError("rollback_on_verify_failure must be true or false.")
+        if verify_commands is not None:
+            from power_plans import prepare_checks
+            prepare_checks(self, verify_commands, verify_shell, verify_timeout_sec)
 
         with self.lock:
             seen: set[str] = set()
@@ -1721,8 +1807,9 @@ class ScopedFiles:
                 for item in staged
             ]
             changes = []
+            created_dirs: list[Path] = []
             if not dry_run:
-                self._commit_edits(staged)
+                created_dirs = self._commit_edits(staged)
                 if self._mutation_hook_enabled():
                     for item in staged:
                         original = item["original"]
@@ -1731,15 +1818,55 @@ class ScopedFiles:
                             "created" if item["action"] == "created" else "modified", written=item["bytes"],
                         ))
             checkpoint = self._notify_mutation("apply_edits", changes) if not dry_run else None
+            verification = None
+            if verify_commands is not None:
+                if dry_run:
+                    verification = {"skipped": True, "reason": "dry_run"}
+                else:
+                    from power_plans import run_checks
+                    verification = run_checks(self, verify_commands, verify_shell, verify_timeout_sec)
+            rolled_back = False
+            rollback_error = None
+            applied = not dry_run
+            if verification is not None and not verification.get("skipped") and not verification["all_passed"] \
+                    and rollback_on_verify_failure:
+                rollback_errors: list[str] = []
+                for item in reversed(staged):
+                    try:
+                        destination = item["target"]
+                        self.resolve(str(destination), missing_ok=True)
+                        if item["original"] is None:
+                            _io_path(destination).unlink(missing_ok=True)
+                        else:
+                            self._atomic_write_bytes(destination, item["original"], replace_existing=True)
+                    except (OSError, ToolError) as error:
+                        rollback_errors.append(f"{item['shown']}: {error}")
+                for directory in reversed(created_dirs):
+                    try:
+                        _io_path(directory).rmdir()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        rollback_errors.append(f"{directory}: {error}")
+                rolled_back = not rollback_errors
+                applied = bool(rollback_errors)
+                rollback_error = "; ".join(rollback_errors) if rollback_errors else None
 
-        return {
+        result = {
             "checkpoint": checkpoint,
-            "applied": not dry_run,
+            "applied": applied,
             "files_count": len(results),
             "results": results,
         }
+        if verification is not None:
+            result.update({
+                "verification": verification,
+                "rolled_back": rolled_back,
+                "rollback_error": rollback_error,
+            })
+        return result
 
-    def _commit_edits(self, staged: list[dict]) -> None:
+    def _commit_edits(self, staged: list[dict]) -> list[Path]:
         with ExitStack() as backups:
             originals: dict[Path, Path] = {}
             for item in staged:
@@ -1791,6 +1918,7 @@ class ScopedFiles:
                     except (OSError, ToolError) as rollback_error:
                         error.add_note(f"Could not remove {directory}: {rollback_error}")
                 raise
+            return created_dirs
 
     def write_file_chunk(
         self,

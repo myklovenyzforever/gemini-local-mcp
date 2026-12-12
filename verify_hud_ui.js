@@ -31,6 +31,7 @@
     if (url === '/api/state') {
       data = fixture.statePayload || {instance_id: 'fixture-restarted', state_rev: 1, conversations: [], items: []};
     }
+    if (url === '/api/settings') data = {ok: true, settings: {...store.settings, ...body}};
     if (url === '/api/artifacts/preview') {
       data = {ok: true, artifact: {artifact_id: body.artifact_id || 'art', title: '交付报告', path: 'report.md', kind: 'markdown', conv_id: 'a', version: 1, render_mode: body.force ? 'pdf' : 'raw'}};
     }
@@ -69,6 +70,28 @@
   f.send({type: 'state', state, state_rev: 1});
   await frame();
   assert(el('projectName').textContent === 'a' && el('projectName').title === 'project/a', 'project path');
+  assert(el('workspaceLockTag').hidden && el('workspaceScopeStatus').textContent === '默认授权范围', 'default workspace scope');
+  assert([...el('profileSelect').options].some(option => option.value === 'lean_coding' && option.textContent === '极简编程（14 核心）'), 'lean coding option');
+  const hints = [...el('workspaceHints').options].map(option => option.value);
+  assert(hints.includes('project/a') && hints.includes('project/b'), 'workspace hints from conversations');
+  el('profileSelect').value = 'lean_coding';
+  el('profileSelect').dispatchEvent(new Event('change', {bubbles: true}));
+  await frame();
+  assert(f.requests.some(([url, body]) => url === '/api/settings' && body.tool_profile === 'lean_coding'), 'lean coding settings round trip');
+  assert(el('profileSelect').value === 'lean_coding', 'lean coding selection retained');
+  document.querySelector('.project-menu').open = true;
+  el('workspacePathInput').value = 'project/b';
+  act('pin-workspace').click();
+  await frame();
+  assert(f.requests.some(([url, body]) => url === '/api/settings' && body.active_workspace === 'project/b'), 'pin workspace settings round trip');
+  assert(!el('workspaceLockTag').hidden && el('workspaceScopeStatus').textContent === '已锁定工作区沙箱', 'locked workspace badge');
+  assert(el('projectName').textContent === 'a' && el('projectName').title === 'project/a', 'badge preserves project text and title');
+  assert(document.documentElement.scrollWidth <= innerWidth, 'open workspace panel has no overflow');
+  act('clear-workspace').click();
+  await frame();
+  assert(f.requests.some(([url, body]) => url === '/api/settings' && body.active_workspace === null), 'clear workspace settings round trip');
+  assert(el('workspaceLockTag').hidden && el('workspaceScopeStatus').textContent === '默认授权范围', 'workspace unlocked UI');
+  document.querySelector('.project-menu').open = false;
   assert(!el('progressPanel').querySelector('.progress-steps') && el('progressPanel').textContent.includes('3/12'), 'compact 12-step plan');
   assert(document.querySelectorAll('.mode-tabs button').length === 4, 'four modes');
   assert(document.documentElement.scrollWidth <= innerWidth, 'no horizontal overflow');
@@ -165,6 +188,13 @@
 
   await mainView.changeMode('files');
   assert(el('ideEntries').querySelector('[data-act="ide-parent"]'), 'empty directory parent');
+  assert(document.querySelector('[data-act="ide-pin-workspace"]'), 'IDE pin workspace action');
+  assert(document.documentElement.scrollWidth <= innerWidth, 'file toolbar has no horizontal overflow');
+  await mainView.runWorkbenchAction('ide-pin-workspace');
+  await frame();
+  assert(f.requests.some(([url, body]) => url === '/api/settings' && body.active_workspace === 'project/empty'), 'IDE pins current directory');
+  await mainView.runWorkbenchAction('clear-workspace');
+  await frame();
   await mainView.openIdeFile('small.txt');
   const editor = el('ideEditorArea');
   editor.focus();

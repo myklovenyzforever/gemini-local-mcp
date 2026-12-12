@@ -20,13 +20,27 @@ __HUD_CSS__
         <span id="connDot" class="dot offline" role="status" aria-live="polite" aria-label="正在连接"></span>
         <details class="project-menu">
           <summary id="projectName" aria-label="查看当前项目路径">工作台</summary>
-          <div class="project-panel"><code id="projectPath"></code><button data-act="copy-project">复制完整路径</button></div>
+          <span id="workspaceLockTag" class="workspace-lock-tag" hidden>沙箱</span>
+          <div class="project-panel">
+            <code id="projectPath"></code><button data-act="copy-project">复制完整路径</button>
+            <div class="workspace-scope">
+              <strong id="workspaceScopeStatus">默认授权范围</strong>
+              <p>锁定仅收窄当前授权范围，不会扩大权限；切换即时生效。</p>
+              <input id="workspacePathInput" list="workspaceHints" aria-label="工作区沙箱路径" placeholder="输入基线授权内的目录" spellcheck="false">
+              <datalist id="workspaceHints"></datalist>
+              <div class="workspace-actions">
+                <button data-act="pin-workspace">0ms 锁定工作区</button>
+                <button data-act="clear-workspace">解除锁定</button>
+              </div>
+            </div>
+          </div>
         </details>
         <details class="prefs-popover">
           <summary aria-label="打开偏好面板"><i data-icon="prefs"></i>偏好</summary>
           <div class="prefs-panel">
             <label>工具场景档位<select id="profileSelect" data-act="set-profile">
-              <option value="all">全能模式</option><option value="coding">极速编程</option>
+              <option value="all">全能模式</option><option value="lean_coding">极简编程（14 核心）</option>
+              <option value="coding">极速编程</option>
               <option value="office_research">科研办公</option><option value="automation">网页与桌面自动化</option>
             </select></label>
             <label>外观<select data-act="set-theme"><option value="system">跟随系统</option>
@@ -107,6 +121,7 @@ __HUD_CSS__
             <button id="ideParentBtn" data-act="ide-parent" aria-label="上一级目录"><i data-icon="up"></i></button>
             <input id="idePathInput" list="ideRoots" aria-label="本地目录" placeholder="目录路径" spellcheck="false"><datalist id="ideRoots"></datalist>
             <button data-act="ide-go">跳转</button><button data-act="ide-refresh" aria-label="刷新目录"><i data-icon="refresh"></i></button>
+            <button data-act="ide-pin-workspace" title="将当前浏览目录 0ms 锁定为工作区沙箱"><i data-icon="pin"></i>锁定目录</button>
           </div><button class="ghost" data-act="ide-use-conv-ws">当前对话目录</button></div>
           <div class="ide-card ide-list-card"><div id="ideEntries"></div></div>
           <div id="ideEditor" class="ide-card ide-editor" hidden>

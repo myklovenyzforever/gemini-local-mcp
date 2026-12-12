@@ -72,7 +72,11 @@ Bring an **Antigravity Desktop-parity local Windows workbench** to **Google Gemi
 
 ## 53 / 54 Full-Stack Local Tools Overview
 
-Registered totals (read-only hints in parentheses) are `all` 53 (31), `coding` 43 (26), `office_research` 31 (18), and `automation` 29 (19). On supported hosts `science_connector` adds one tool to the all and office profiles.
+Registered totals (read-only hints in parentheses) are `all` 53 (31), `lean_coding` 14 (8), `coding` 43 (26), `office_research` 31 (18), and `automation` 29 (19). On supported hosts `science_connector` adds one tool to the all and office profiles.
+
+`lean_coding` exposes exactly 14 core tools (8 read-only) for code discovery, review, batch edits, plan application, checks, and rollback; the other four profile totals are unchanged. Both `apply_edits` and `apply_change_plan` accept `verify_commands`, `verify_shell`, `verify_timeout_sec`, and `rollback_on_verify_failure`: dangerous commands and out-of-scope working directories are rejected before any write, dry runs skip execution, and failed verification can either retain changes with logs or fully restore them.
+
+The HUD top bar, file toolbar, and tray can instantly (0 ms) narrow the live scope to a baseline-authorized directory or clear the lock. `mcp://workspace/status` is read-only and reports `active_workspace` and `narrowed`; no MCP tool allows an LLM to change the workspace sandbox.
 
 | Category | Count | Tools |
 | :--- | :---: | :--- |

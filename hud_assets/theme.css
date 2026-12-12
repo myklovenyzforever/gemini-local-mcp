@@ -198,6 +198,18 @@
     transition: background .12s ease;
   }
   .project-menu summary:hover { background: var(--card-hover); }
+  .workspace-lock-tag {
+    flex: none;
+    padding: 1px 5px;
+    border: 1px solid var(--accent-border);
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-size: 10px;
+    font-weight: 650;
+    line-height: 16px;
+  }
+  .workspace-lock-tag[hidden] { display: none; }
   .project-panel {
     position: absolute;
     z-index: 45;
@@ -221,6 +233,12 @@
     font-size: 11.5px;
     overflow-wrap: anywhere;
   }
+  .workspace-scope { display: grid; gap: 7px; padding-top: 9px; border-top: 1px solid var(--border); }
+  .workspace-scope strong { color: var(--accent-ink); font-size: 12px; }
+  .workspace-scope p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+  .workspace-scope input { width: 100%; min-width: 0; }
+  .workspace-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+  .workspace-actions button { flex: 1 1 auto; }
 
   .masthead-btn, .prefs-popover > summary {
     display: inline-flex;
@@ -931,6 +949,9 @@
     .conv-toolbar { padding: 4px 8px; gap: 4px; }
     .feed { padding: 6px 8px; gap: 6px; }
     .ide-view { padding: 6px 8px; }
+    .ide-toolbar { flex-wrap: wrap; }
+    .ide-toolbar input { flex: 1 1 130px; }
+    .project-panel { width: min(290px, calc(100vw - 34px)); }
     .inspector { width: 100%; box-shadow: none; }
     #filesView.editor-open .ide-list-card { max-height: 18vh; }
     #promptBasket { margin: 4px 8px 6px; padding: 5px 8px; }

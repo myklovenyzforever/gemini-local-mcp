@@ -42,7 +42,12 @@ _PREVIEW_SUFFIXES = {
     ".html", ".htm", ".md", ".mmd", ".mermaid", ".svg", ".tex", ".pdf",
     ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
 }
-TOOL_PROFILES = ("all", "coding", "office_research", "automation")
+TOOL_PROFILES = ("all", "lean_coding", "coding", "office_research", "automation")
+_LEAN_CODING_TOOLS = {
+    "list_directory", "search_text", "read_text", "read_files_batch", "code_intel",
+    "git_status_diff", "plan_changes", "checkpoint_inspect", "edit_text", "apply_edits",
+    "apply_change_plan", "run_checks", "run_command", "checkpoint_revert",
+}
 _CORE_TOOLS = {
     "list_directory", "directory_tree", "search_names", "search_text", "file_info",
     "read_text", "read_files_batch", "task_progress", "artifact_inspect", "memory_read", "memory_write",
@@ -73,7 +78,9 @@ _PROFILE_TOOLS = {
 TOOL_ROUTING_TABLE = """| 任务或结果 | 工具与下一步 |
 | --- | --- |
 | 定位代码 | `search_text` → `code_intel` 查定义或引用 → `read_files_batch` 读命中行。 |
-| 修改与验证 | 单文件用 `edit_text`。跨文件用 `plan_changes` → 核对 diff → `apply_change_plan` → `run_checks`。 |
+| 修改与验证 | 单文件用 `edit_text`。跨文件用 `plan_changes` → 核对 diff → `apply_change_plan`；可传 `verify_commands` 写后自动校验，失败时按需 `rollback_on_verify_failure=True` 完整回滚。 |
+| 精简编程 lean_coding | 仅暴露 14 个核心工具（8 只读），覆盖定位、审查、批量修改、计划应用、校验与回滚；缺工具时由用户切换其他档位。 |
+| 工作区作用域 | 用只读资源 `mcp://workspace/status` 查看 `active_workspace` / `narrowed`；沙箱仅由托盘或工作台 `/api/settings` 切换，0ms 生效且只收窄不扩权。 |
 | 审查与回滚 | 核对写入结果的 `checkpoint_id` 和 `recoverable`，用 `checkpoint_inspect` 审查，再对可恢复文件调用 `checkpoint_revert`。 |
 | 隔离编码 | `subagent_dispatch` 启动 worktree_code → `subagent_status` → review_worktree → apply_worktree 或 discard_worktree。 |
 | 科研办公 office_research | `read_document` 按 next_row / next_page 分页 → `write_document` → 按需 `office_export` → `artifact_inspect(action="preview")` 验收。 |
@@ -304,9 +311,15 @@ def register_power_tools(
             if type(stored["desktop_enabled"]) is not bool:
                 raise ToolError("hud-settings.json contains an invalid desktop_enabled value.")
             desktop.set_enabled(stored["desktop_enabled"])
+        if "active_workspace" in stored:
+            try:
+                files.set_active_workspace(stored["active_workspace"])
+            except ToolError:
+                files.set_active_workspace(None)
 
     settings_lock = threading.RLock()
     allowed_profiles = {name: _CORE_TOOLS | extra for name, extra in _PROFILE_TOOLS.items()}
+    allowed_profiles["lean_coding"] = set(_LEAN_CODING_TOOLS)
     if science_available.get("available"):
         allowed_profiles["office_research"].add("science_connector")
 
@@ -315,6 +328,7 @@ def register_power_tools(
             return {
                 "tool_profile": current_profile,
                 "desktop_enabled": desktop.is_enabled(),
+                "active_workspace": files.get_active_workspace(),
                 "science_available": bool(science_available.get("available")),
             }
 
@@ -333,7 +347,8 @@ def register_power_tools(
         if settings_path is None:
             return
         payload = json.dumps(
-            {"tool_profile": settings["tool_profile"], "desktop_enabled": settings["desktop_enabled"]},
+            {"tool_profile": settings["tool_profile"], "desktop_enabled": settings["desktop_enabled"],
+             "active_workspace": settings["active_workspace"]},
             ensure_ascii=False, indent=2,
         ).encode("utf-8")
         temporary = None
@@ -355,7 +370,7 @@ def register_power_tools(
         nonlocal current_profile
         if not isinstance(updates, dict):
             raise ToolError("Settings updates must be an object.")
-        unknown = set(updates) - {"tool_profile", "desktop_enabled"}
+        unknown = set(updates) - {"tool_profile", "desktop_enabled", "active_workspace"}
         if unknown:
             raise ToolError(f"Unknown settings: {', '.join(sorted(unknown))}")
         if "tool_profile" in updates and updates["tool_profile"] not in TOOL_PROFILES:
@@ -366,6 +381,10 @@ def register_power_tools(
             previous = get_settings()
             updated = {**previous, **updates}
             desktop_changed = updated["desktop_enabled"] != previous["desktop_enabled"]
+            workspace_changed = updated["active_workspace"] != previous["active_workspace"]
+            if workspace_changed:
+                files.set_active_workspace(updated["active_workspace"])
+                updated["active_workspace"] = files.get_active_workspace()
             if desktop_changed:
                 desktop.set_enabled(updated["desktop_enabled"])
             try:
@@ -377,6 +396,14 @@ def register_power_tools(
                     except Exception as rollback_error:
                         error.add_note(
                             f"Rollback of desktop_enabled also failed ({rollback_error}); "
+                            "disk settings may differ from live state."
+                        )
+                if workspace_changed:
+                    try:
+                        files.set_active_workspace(previous["active_workspace"])
+                    except Exception as rollback_error:
+                        error.add_note(
+                            f"Rollback of active_workspace also failed ({rollback_error}); "
                             "disk settings may differ from live state."
                         )
                 raise
@@ -596,9 +623,18 @@ def register_power_tools(
         return plans.plan_changes(operations, title)
 
     @mcp.tool(annotations=_DESTRUCTIVE)
-    def apply_change_plan(plan_id: str, expected_sha256: str) -> dict:
-        """Atomically apply a confirmed change plan and refresh previews for its deliverables."""
-        result = plans.apply_change_plan(plan_id, expected_sha256)
+    def apply_change_plan(
+        plan_id: str, expected_sha256: str,
+        verify_commands: list[dict] | None = None,
+        verify_shell: Literal["powershell", "cmd"] = "powershell",
+        verify_timeout_sec: int = 60,
+        rollback_on_verify_failure: bool = False,
+    ) -> dict:
+        """Atomically apply a confirmed change plan, optionally verify it and roll back on failure."""
+        result = plans.apply_change_plan(
+            plan_id, expected_sha256, verify_commands, verify_shell,
+            verify_timeout_sec, rollback_on_verify_failure,
+        )
         for item in result.get("results") or []:
             if isinstance(item, dict) and item.get("op") != "recycle":
                 register_preview(item.get("abs_path"))
@@ -722,7 +758,7 @@ def register_power_tools(
         """Return a compact JSON snapshot of workspace, settings, jobs, and deliverables."""
         active_jobs = [job for job in jobs.snapshot() if job.get("status") in {"running", "stopping"}]
         payload = {
-            "default_root": str(files.root),
+            **files.effective_scope(),
             "multi_root": bool(files.multi_root),
             "settings": get_settings(),
             "active_jobs": active_jobs,

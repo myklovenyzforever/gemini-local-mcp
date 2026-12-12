@@ -4,7 +4,7 @@ const store = {
   conversations: [],
   items: [],
   jobs: [],
-  settings: { tool_profile: 'all', desktop_enabled: false, science_available: false },
+  settings: { tool_profile: 'all', desktop_enabled: false, active_workspace: null, science_available: false },
   dock: { docked: false, magnetic_follow: false, auto_companion: true, preset: 'left_75', ratio: .75, gemini_side: 'left' },
   dockBusy: false,
   composers: new Map(),
@@ -660,6 +660,7 @@ class HudView {
       this.ideParent = data.parent;
       this.ideNextOffset = data.next_offset;
       this.doc.getElementById('idePathInput').value = data.absolute_path;
+      this.renderWorkspaceScope();
       this.renderIdeEntries();
     } catch (error) {
       if (this.ideListRequest === request) throw error;
@@ -874,6 +875,38 @@ class HudView {
     }
   }
 
+  async setActiveWorkspace(path) {
+    const res = await apiPost('/api/settings', {active_workspace: path});
+    if (!res.ok) throw new Error(res.error || '工作区切换失败');
+    store.settings = res.settings || store.settings;
+    this.renderWorkspaceScope();
+    renderAllViews();
+    this.toast(path ? '工作区沙箱已锁定（0ms 生效）' : '已解除锁定，恢复默认授权范围', 'success');
+  }
+
+  renderWorkspaceScope() {
+    const active = store.settings.active_workspace || null;
+    const status = this.doc.getElementById('workspaceScopeStatus');
+    if (status) status.textContent = active ? '已锁定工作区沙箱' : '默认授权范围';
+    const tag = this.doc.getElementById('workspaceLockTag');
+    if (tag) {
+      tag.hidden = !active;
+      tag.textContent = '沙箱';
+      tag.title = active || '';
+    }
+    const input = this.doc.getElementById('workspacePathInput');
+    if (input && this.doc.activeElement !== input) input.value = active || this.currentConversation()?.workspace_hint || this.ideCurrentDir || '';
+    const hints = this.doc.getElementById('workspaceHints');
+    if (hints) {
+      const paths = [...new Set([
+        ...store.conversations.map(conv => conv.workspace_hint),
+        ...Array.from(this.doc.getElementById('ideRoots')?.options || [], option => option.value),
+        this.ideCurrentDir, this.doc.getElementById('idePathInput')?.value,
+      ].filter(path => typeof path === 'string' && path.trim()))];
+      hints.innerHTML = paths.map(path => `<option value="${esc(path)}"></option>`).join('');
+    }
+  }
+
   async runWorkbenchAction(action, button, stepEl) {
     try {
       switch (action) {
@@ -886,6 +919,19 @@ class HudView {
           const path = this.currentConversation()?.workspace_hint;
           if (!path) throw new Error('当前对话暂无工作目录。');
           await this.loadIdeDirectory(path);
+          break;
+        }
+        case 'pin-workspace': {
+          const path = this.doc.getElementById('workspacePathInput').value.trim();
+          if (!path) throw new Error('请输入基线授权内的工作区目录。');
+          await this.setActiveWorkspace(path);
+          break;
+        }
+        case 'clear-workspace': await this.setActiveWorkspace(null); break;
+        case 'ide-pin-workspace': {
+          const path = this.ideCurrentDir || this.doc.getElementById('idePathInput').value.trim();
+          if (!path) throw new Error('请先浏览一个目录。');
+          await this.setActiveWorkspace(path);
           break;
         }
         case 'ide-open-dir': await this.loadIdeDirectory(button.dataset.path); break;
@@ -1020,7 +1066,7 @@ class HudView {
 
     const act = btn.dataset.act;
     if (stepEl && btn) ev.preventDefault();
-    if (act.startsWith('ide-') || act.startsWith('clip-')) {
+    if (act.startsWith('ide-') || act.startsWith('clip-') || act === 'pin-workspace' || act === 'clear-workspace') {
       await this.runWorkbenchAction(act, btn, stepEl);
       return;
     }
@@ -1330,6 +1376,7 @@ class HudView {
     notify.setAttribute('aria-pressed', String(store.notifications));
     notify.title = store.notifications ? '关闭声音与标题提醒' : '开启声音与标题提醒';
     notify.style.opacity = store.notifications ? '1' : '0.55';
+    this.renderWorkspaceScope();
     const profile = this.doc.getElementById('profileSelect');
     if (profile) profile.value = store.settings.tool_profile || 'all';
     const desktop = this.doc.getElementById('desktopToggleBtn');

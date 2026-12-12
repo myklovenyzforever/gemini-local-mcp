@@ -817,7 +817,7 @@ class ActivityHub:
 
     def _current_settings(self) -> dict[str, Any]:
         settings = self.runtime.get_settings() if self.runtime is not None else {
-            "tool_profile": "all", "desktop_enabled": False, "science_available": False,
+            "tool_profile": "all", "desktop_enabled": False, "active_workspace": None, "science_available": False,
         }
         return {**settings, "history_retention_days": self.history_retention_days}
 
@@ -1781,9 +1781,10 @@ def _ide_directory(files: ScopedFiles, path: str) -> Path:
 
 
 def _ide_roots(files: ScopedFiles) -> tuple[list[str], str]:
-    roots = ([entry["name"] for entry in files.list_directory("")["entries"]]
+    active = files.get_active_workspace()
+    roots = ([active] if active else [entry["name"] for entry in files.list_directory("")["entries"]]
              if files.all_drives else [str(root) for root in files.roots])
-    for path in dict.fromkeys([str(files.root), *roots]):
+    for path in dict.fromkeys([active or str(files.root), *roots]):
         with suppress(ToolError, OSError):
             return roots, str(_ide_directory(files, path))
     return roots, ""
@@ -1791,7 +1792,7 @@ def _ide_roots(files: ScopedFiles) -> tuple[list[str], str]:
 
 def _ide_listing(files: ScopedFiles, path: str, offset: int) -> dict[str, Any]:
     listing = files.list_directory(path, offset=offset)
-    directory = None if not path and files.multi_root else _ide_directory(files, path)
+    directory = None if not path and files.multi_root and files.get_active_workspace() is None else _ide_directory(files, path)
     parent = None
     if directory is not None:
         if directory == directory.parent and files.all_drives:

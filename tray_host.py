@@ -70,12 +70,16 @@ ID_STATUS = 1019
 ID_SERVICE_STATUS = 1020
 ID_RECONNECT = 1021
 ID_DOCK_SNAP = 1022
+ID_TOOL_PROFILE_LEAN_CODING = 1023
+ID_CLEAR_WORKSPACE = 1024
+ID_WORKSPACE_CANDIDATE_BASE = 1100
 
 TERMINAL_LIMIT = 100
 ACTIVE_STATUSES = {"running", "stopping", "queued", "pending", "starting"}
 
 TOOL_PROFILES = (
     ("all", ID_TOOL_PROFILE_ALL, "全能模式（全部工具）", "全能"),
+    ("lean_coding", ID_TOOL_PROFILE_LEAN_CODING, "极简编程（14 核心工具）", "极简"),
     ("coding", ID_TOOL_PROFILE_CODING, "极速编程（代码/Git/终端/子智能体）", "编程"),
     ("office_research", ID_TOOL_PROFILE_OFFICE_RESEARCH, "科研与办公（文档/看图/下载/科研软件）", "科研"),
     ("automation", ID_TOOL_PROFILE_AUTOMATION, "网页与桌面自动化（浏览器/UIA/截屏）", "自动化"),
@@ -294,6 +298,8 @@ def build_menu(
     auto_companion: bool = True,
     summary: str = "正在检测本地工作台",
     services: str = "正在检测服务",
+    active_workspace: str | None = None,
+    workspace_candidates: list[str] | tuple[str, ...] = (),
 ) -> int:
     menu = win32gui.CreatePopupMenu()
     routing_label = "已锁定" if routing_mode == "locked" else "智能自动"
@@ -322,6 +328,13 @@ def build_menu(
             append_menu(profile_menu, label, command_id, checked=profile == selected_profile)
         append_menu(permissions, "允许桌面无障碍操控 (UIA)", ID_TOGGLE_DESKTOP_CONTROL, checked=desktop_enabled)
         append_menu(permissions, "桌面完成与报错通知", ID_TOGGLE_NOTIFICATIONS, checked=notifications_enabled)
+        workspace_menu = append_submenu(menu, "工作区沙箱（已锁定）" if active_workspace else "工作区沙箱（默认授权范围）")
+        append_menu(workspace_menu, "解除锁定", ID_CLEAR_WORKSPACE, checked=not active_workspace)
+        for index, path in enumerate(dict.fromkeys(workspace_candidates)):
+            if index >= 8:
+                break
+            append_menu(workspace_menu, shorten(path, 72), ID_WORKSPACE_CANDIDATE_BASE + index,
+                        checked=path == active_workspace)
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         append_menu(menu, "退出托盘", ID_EXIT)
     except Exception:
@@ -386,6 +399,8 @@ class TrayApp:
         self.routing_mode = "auto"
         self.tool_profile = "all"
         self.desktop_enabled = False
+        self.active_workspace: str | None = None
+        self.workspace_candidates: list[str] = []
         self.dock_follow = False
         self.auto_companion = True
         self.dock_snap_pending = False
@@ -511,6 +526,9 @@ class TrayApp:
             desktop_enabled = settings.get("desktop_enabled")
             if isinstance(desktop_enabled, bool):
                 self.desktop_enabled = desktop_enabled
+            active_workspace = settings.get("active_workspace")
+            if active_workspace is None or isinstance(active_workspace, str):
+                self.active_workspace = active_workspace or None
 
     def _apply_state(self, state: dict[str, Any]) -> None:
         with self.lock:
@@ -523,6 +541,13 @@ class TrayApp:
             routing = state.get("routing") or {}
             if routing.get("mode") in ("auto", "locked"):
                 self.routing_mode = routing["mode"]
+            candidates = []
+            for conversation in state.get("conversations") or []:
+                if isinstance(conversation, dict):
+                    path = conversation.get("workspace_hint")
+                    if isinstance(path, str) and path.strip() and path not in candidates:
+                        candidates.append(path)
+            self.workspace_candidates = candidates[:8]
         self._recompute_status()
 
     def _apply_dock(self, dock: Any) -> None:
@@ -702,6 +727,16 @@ class TrayApp:
             self._notify("工具场景档位已切换", f"当前：{TOOL_PROFILE_LABELS[tool_profile]}")
         except (OSError, ValueError):
             self._notify("无法切换工具场景档位", "请确认 MCP 与 HUD 已启动，且 HUD 令牌存在。", is_error=True)
+
+    def _set_active_workspace(self, path: str | None) -> None:
+        try:
+            payload = self._post_settings({"active_workspace": path})
+            active = (payload.get("settings") or {}).get("active_workspace")
+            with self.lock:
+                self.active_workspace = active if isinstance(active, str) else None
+            self._notify("工作区沙箱已更新", active or "已解除锁定，恢复启动基线授权范围")
+        except (OSError, ValueError):
+            self._notify("无法切换工作区沙箱", "请确认目录仍在基线授权范围内，且 MCP 与 HUD 已启动。", is_error=True)
 
     def _post_dock(self, payload: dict[str, Any]) -> dict[str, Any]:
         token = (self.private / "hud.token").read_text(encoding="utf-8-sig").strip()
@@ -1043,10 +1078,10 @@ def _check_native_menu() -> None:
         menu = build_menu("auto", enabled, enabled, profile, enabled, enabled, not enabled, "本地就绪")
         try:
             top = commands(menu)
-            assert len(top) == 8 and top[:3] == [ID_OPEN_HUD, ID_TOGGLE_AUTO_COMPANION, ID_STATUS] and top[-1] == ID_EXIT
+            assert len(top) == 9 and top[:3] == [ID_OPEN_HUD, ID_TOGGLE_AUTO_COMPANION, ID_STATUS] and top[-1] == ID_EXIT
             assert checked(menu, ID_TOGGLE_AUTO_COMPANION) != enabled
             assert win32gui.GetMenuState(menu, ID_STATUS, win32con.MF_BYCOMMAND) & win32con.MF_GRAYED
-            for position, label in enumerate(("工作台", "连接与诊断", "权限"), start=3):
+            for position, label in enumerate(("工作台", "连接与诊断", "权限", "工作区沙箱（默认授权范围）"), start=3):
                 buf = ctypes.create_unicode_buffer(64)
                 get_label(menu, position, buf, len(buf), win32con.MF_BYPOSITION)
                 assert buf.value == label
@@ -1061,6 +1096,9 @@ def _check_native_menu() -> None:
             profiles = win32gui.GetSubMenu(permissions, 0)
             assert commands(profiles) == list(TOOL_PROFILE_IDS)
             assert [p for cmd, p in TOOL_PROFILE_IDS.items() if checked(profiles, cmd)] == [profile]
+            workspace = win32gui.GetSubMenu(menu, 6)
+            assert commands(workspace) == [ID_CLEAR_WORKSPACE]
+            assert checked(workspace, ID_CLEAR_WORKSPACE)
         finally:
             win32gui.DestroyMenu(menu)
 

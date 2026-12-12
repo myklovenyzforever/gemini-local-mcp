@@ -29,7 +29,10 @@
 ## 核心特性
 
 - **MCP 与 OAuth 接入**：基于 FastMCP（Streamable HTTP）+ 本机单用户 Keycloak（OAuth 2.1 + PKCE）+ Cloudflare Tunnel HTTPS 转发，同时兼容动态客户端注册（DCR）、`client_secret_basic` 与 Google Account Linking 表单鉴权，通过配置的 HTTPS 端点交换 MCP 请求与 OAuth 令牌。
-- **Antigravity Desktop 对标级 53 / 54 项全栈工具（31 项注册为只读 + 4 档场景动态切换）**：
+- **Antigravity Desktop 对标级 53 / 54 项全栈工具（31 项注册为只读 + 5 档场景动态切换）**：
+  - **极简编程 `lean_coding`**：仅暴露 14 个核心工具（8 个只读），覆盖代码定位、审查、批量修改、计划应用、校验与回滚；其他 4 档工具数量保持不变。
+  - **写后自动校验与可选回滚**：`apply_edits` 与 `apply_change_plan` 支持 `verify_commands` / `verify_shell` / `verify_timeout_sec` / `rollback_on_verify_failure`；危险命令和越界 cwd 在写盘前拦截，`dry_run` 跳过执行，校验失败可保留修改或完整还原。
+  - **0ms 只收窄工作区热切换**：工作台顶栏、文件工具条或托盘可把基线授权内的目录即时锁定为沙箱，也可即时解除；`mcp://workspace/status` 只读暴露 `active_workspace` 与 `narrowed`，不存在允许 LLM 修改沙箱的 MCP 工具。
   - **自动时光机快照与一键回滚**：所有写操作底层自动保存 SHA-256 去重快照，支持在工作台双栏红绿对比 Diff 并按单文件或整轮秒级撤回（新建文件自动入回收站，撤回前自动生成防悔快照，内置外部修改冲突拦截）；
   - **交付物沙箱实时预览 & 全套 Office 引擎**：零额外依赖原生生成 `.docx`、`.xlsx` 和 **16:9 `.pptx` 幻灯片**，支持调用本机隔离 Office COM 导出高保真 `.pdf`（`office_export`），并在工作台右侧 `<iframe>` 实时渲染 HTML、Markdown、Mermaid、LaTeX、SVG、PDF、图片与 Office 文档；
   - **极速检索、预演批改与代码智能**：`search_text` 自动启用 `ripgrep` 极速引擎；`plan_changes` + `apply_change_plan` 将最多 20 步跨文件改动合并为“只读 Diff 预演 → 单次确认原子落盘”；`run_checks` 并发执行最多 8 项检查；`code_intel` 提供 AST + `rg` 定义/引用跳转与 `ruff`/`pyright`/`tsc` 诊断；
@@ -113,7 +116,7 @@ Cloudflare Tunnel (bin/cloudflared.exe)
 
 ## 53 / 54 项内置工具一览
 
-括号内为 `readOnlyHint: true` 数量。`all` 有 53（31）项，`coding` 有 43（26）项，`office_research` 有 31（18）项，`automation` 有 29（19）项。检测到科研软件时，全能与办公档各增加一个 `science_connector`。参数与降级路径见[工具速查表](./gemini-skill/TOOLS-CHEATSHEET.md)。
+括号内为 `readOnlyHint: true` 数量。`all` 有 53（31）项，`lean_coding` 有 14（8）项，`coding` 有 43（26）项，`office_research` 有 31（18）项，`automation` 有 29（19）项。检测到科研软件时，全能与办公档各增加一个 `science_connector`。参数与降级路径见[工具速查表](./gemini-skill/TOOLS-CHEATSHEET.md)。
 
 | 能力分类 | 数量 | 包含工具 |
 | :--- | :---: | :--- |
